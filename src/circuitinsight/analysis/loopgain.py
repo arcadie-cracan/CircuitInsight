@@ -451,11 +451,38 @@ def return_ratio(system: MnaSystem, source: str,
                                [name] + list(() if keep is None else keep))
         A_h = system.A.xreplace(subs)
 
-    D = _det(A_h)                                 # poly in s, x (, kept)
-    num = sp.expand(D.xreplace({x: val}) - D.xreplace({x: sp.Integer(0)}))
-    den = sp.expand(D.xreplace({x: sp.Integer(0)}))
-    expr = num / den
-    if sp.count_ops(expr) <= _CANCEL_OPS_LIMIT:
-        expr = sp.cancel(expr)
+    # One determinant, a polynomial in s, x and the kept symbols. The
+    # expansion by minors over a polynomial ring (engine/polydet.py)
+    # serves the fully symbolic case whatever its size, and a hybrid or
+    # numeric one when its plan is small; the split by powers of x and
+    # the cancellation happen in the ring. The fraction-field
+    # determinant stays for the matrices that path declines.
+    from ..engine.mna import _direct_job
+    from ..engine.interp import direct_memory_budget
+    from ..engine.polydet import HYBRID_PLAN_MINORS, PolyDetMemory
+
+    job = _direct_job(A_h, [], [], system,
+                      max_minors=None if is_all(keep) else HYBRID_PLAN_MINORS)
+    pair = None
+    if job is not None:
+        job.mem_budget = direct_memory_budget()
+        try:
+            pair = job.det_ratio(x, val)
+        except PolyDetMemory:
+            raise MnaError(
+                f"the determinant outgrew the memory a direct solve may "
+                f"use ({job.mem_budget / 2 ** 30:.2g} GB; "
+                f"CIN_DIRECT_MEMORY_GB sets it): keep fewer symbols "
+                f"symbolic") from None
+    if pair is not None:
+        expr = pair[0] / pair[1]
+    else:
+        D = _det(A_h)
+        num = sp.expand(D.xreplace({x: val})
+                        - D.xreplace({x: sp.Integer(0)}))
+        den = sp.expand(D.xreplace({x: sp.Integer(0)}))
+        expr = num / den
+        if sp.count_ops(expr) <= _CANCEL_OPS_LIMIT:
+            expr = sp.cancel(expr)
     return TransferFunction(expr=expr, values=dict(system.values),
                             symbols=dict(system.symbols))

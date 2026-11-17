@@ -88,7 +88,7 @@ class SimplifiedTF(TransferFunction):
 
         # rank parameters by how much a spread moves the SIMPLIFIED form:
         # cheap numeric probes on the small expression
-        base_s = self.numeric(freq)
+        base_s = self.numeric_direct(freq)
         names = [n for n in self.values
                  if self.symbols.get(n) is not None
                  and self.symbols[n] in self.expr.free_symbols]
@@ -100,7 +100,7 @@ class SimplifiedTF(TransferFunction):
                                  symbols=dict(self.symbols))
             with np.errstate(divide="ignore", invalid="ignore"):
                 d = np.nanmax(np.abs(
-                    20 * np.log10(np.abs(probe.numeric(freq) / base_s))))
+                    20 * np.log10(np.abs(probe.numeric_direct(freq) / base_s))))
             scores.append((float(d), n))
         scores.sort(reverse=True)
 
@@ -110,7 +110,7 @@ class SimplifiedTF(TransferFunction):
                 vals = dict(self.values)
                 vals[n] = vals[n] * sgn
                 hs = SimplifiedTF(expr=self.expr, values=vals,
-                                  symbols=dict(self.symbols)).numeric(freq)
+                                  symbols=dict(self.symbols)).numeric_direct(freq)
                 # the full-original leg reads through the exact Horner:
                 # float64 on the big assembled expression cancels where
                 # |H| is small in-band (fc field case); the simplified
@@ -228,6 +228,72 @@ def _to_expr(coeffs: dict[int, sp.Expr]) -> sp.Expr:
 #: sp.factor alone was 16 of 41 seconds, purely for display
 _COSMETIC_OPS_LIMIT = 4000
 
+#: and the final factor by term count as well: a sum of a few hundred
+#: products in many symbols has no factored form anyone reads, and
+#: finding out took 17 of 23 s on an 8-stage ladder's 367 terms in 16
+#: symbols, under the operation cap
+_COSMETIC_TERMS_LIMIT = 120
+
+
+def _term_values_ring(poly: sp.Poly, subs: dict):
+    """_term_values for a Poly in s over ZZ[gens] or QQ[gens], the form a
+    symbolic solve gives: each term is read from the ring's own monomials
+    and valued in logarithms, sign apart, so neither the coefficient's
+    re-expansion nor 30-digit evalf per term is needed -- they were 2.5 s
+    of an 8.7 s simplify on a 2130-term op amp. The terms come back in
+    the order sp.expand would give them, so ties break as before. None
+    when the domain is anything else or a value is zero or not real."""
+    import math
+
+    dom = poly.domain
+    if not (dom.is_PolynomialRing and (dom.dom.is_ZZ or dom.dom.is_QQ)):
+        return None
+    gens = list(dom.symbols)
+    logv, sign = [], []
+    for g in gens:
+        if g not in subs:
+            return None
+        try:
+            v = complex(subs[g])
+        except (TypeError, ValueError):
+            return None
+        if v.imag != 0 or v.real == 0 or not math.isfinite(v.real):
+            return None
+        logv.append(math.log(abs(v.real)))
+        sign.append(-1 if v.real < 0 else 1)
+
+    def log_abs(c):
+        if dom.dom.is_ZZ:
+            return math.log(abs(int(c))), (1 if c > 0 else -1)
+        p, q = int(c.numerator), int(c.denominator)
+        return math.log(abs(p)) - math.log(q), (1 if p > 0 else -1)
+
+    raw: dict[int, tuple] = {}
+    top = -math.inf
+    for (k,), elem in poly.rep.to_dict().items():
+        terms, logs, sgn = [], [], []
+        for exps, c in elem.items():
+            lc, sc = log_abs(c)
+            lg = lc + sum(e * logv[i] for i, e in enumerate(exps) if e)
+            for i, e in enumerate(exps):
+                if e and sign[i] < 0 and e % 2:
+                    sc = -sc
+            coef = dom.dom.to_sympy(c)
+            terms.append(sp.Mul(coef, *[gens[i] ** e
+                                        for i, e in enumerate(exps) if e]))
+            logs.append(lg)
+            sgn.append(sc)
+            top = max(top, lg)
+        raw[k] = (terms, logs, sgn)
+    out = {}
+    for k, (terms, logs, sgn) in raw.items():
+        val = {t: sc * math.exp(lg - top) for t, lg, sc in zip(terms, logs, sgn)}
+        order = list(sp.Add.make_args(sp.Add(*terms)))
+        if len(order) != len(terms):
+            return None
+        out[k] = (order, np.array([val[t] for t in order], dtype=complex))
+    return out
+
 
 def _term_values(poly: sp.Poly, subs: dict):
     """Value every additive term of every coefficient ONCE: per power k,
@@ -238,6 +304,9 @@ def _term_values(poly: sp.Poly, subs: dict):
     (jw)^k -- pure numpy, no sympy in the loop. The common scale keeps
     hybrid-mode giant integers inside float64; it divides out of every
     ratio the search ever takes."""
+    fast = _term_values_ring(poly, subs)
+    if fast is not None:
+        return fast
     exacts: dict[int, tuple] = {}
     mags_all = []
     for monom, c in poly.terms():
@@ -260,6 +329,11 @@ def _select_terms(vals: np.ndarray, eps: float) -> np.ndarray:
     smallest terms while the dropped total stays under eps x |sum|."""
     n = len(vals)
     keep = np.ones(n, dtype=bool)
+    if eps > 0.0 and n and not np.any(vals):
+        # every term is worth nothing at these values (a symbol set to
+        # zero): the coefficient goes as a whole. The exact rung, eps = 0,
+        # keeps it, as it keeps everything
+        return np.zeros(n, dtype=bool)
     if n <= 1 or eps <= 0.0:
         return keep
     total = abs(vals.sum())
@@ -330,10 +404,10 @@ def snap_unity(tf, criterion, freqs, h_full):
                            band_hz=tf.band_hz)
     f = np.asarray(freqs, dtype=float)
     try:
-        h_snap = snapped.numeric(f)
+        h_snap = snapped.numeric_direct(f)
         score = float(criterion.score(f, np.asarray(h_full), h_snap))
         score0 = float(criterion.score(f, np.asarray(h_full),
-                                       tf.numeric(f)))
+                                       tf.numeric_direct(f)))
     except Exception:
         return tf, 1.0, None
     # Within the budget the snap is covered outright. Under an ORDER
@@ -524,7 +598,10 @@ def simplify_tf(
         default=sp.Integer(0)) > sp.Integer(10) ** 40
     if cmax not in (0, 1):
         n, d = sp.expand(n / cmax), sp.expand(d / cmax)
-    if not huge and sp.count_ops(n) + sp.count_ops(d) <= _COSMETIC_OPS_LIMIT:
+    small = (len(sp.Add.make_args(n)) + len(sp.Add.make_args(d))
+             <= _COSMETIC_TERMS_LIMIT)
+    if (not huge and small
+            and sp.count_ops(n) + sp.count_ops(d) <= _COSMETIC_OPS_LIMIT):
         expr = _tidy(_absorb_scalar(sp.factor(n))
                      / _absorb_scalar(sp.factor(d)))
     else:

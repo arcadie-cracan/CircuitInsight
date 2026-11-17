@@ -829,3 +829,51 @@ def test_a_shared_symbol_splits_over_its_hot_members():
             assert all(v >= 0 for v in sh.values())
             seen += 1
     assert seen, "no sensitivities to check"
+
+
+def test_an_integrator_is_read_with_its_pole_moved_off_the_origin():
+    """T = -GBW/(jf) with a second pole: 90 deg from the integrator, the
+    rest from the pole. The ledger used to refuse a root at the origin."""
+    gbw, p2 = 1e6, -3e6
+    led = margin_ledger(_Rat(gbw * p2, poles=[0.0, p2]))
+    fu = led.f_unity_hz
+    assert fu == pytest.approx(0.954e6, rel=5e-3)
+    assert led.pm_deg == pytest.approx(90 - np.degrees(np.arctan(fu / 3e6)),
+                                       abs=1e-3)
+    assert led.anchor_note.startswith("an integrator: its pole is read at")
+    assert led.anchor_note in led.describe()
+    shares = {round(e.f0_hz, 3): e.phase_deg for e in led.entries[1:]}
+    assert shares[3.0] == pytest.approx(-90.0, abs=1e-3)       # the moved pole
+    assert shares[3e6] == pytest.approx(-np.degrees(np.arctan(fu / 3e6)),
+                                        abs=1e-6)
+    assert led.phase_residual_deg < 1e-3
+
+
+def test_a_loop_gain_that_is_zero_at_dc_is_read_above_its_first_pole():
+    p = [-10.0, -1e3, -1e7]
+    K = -1e3 * p[1] * p[2]                    # flat at -1000 from 10 Hz to 1 kHz
+    led = margin_ledger(_Rat(K, poles=p, zeros=[0.0]))
+    fu = led.f_unity_hz
+    assert fu == pytest.approx(0.995e6, rel=5e-3)
+    assert led.pm_deg == pytest.approx(
+        180 - np.degrees(np.arctan(fu / 1e3) + np.arctan(fu / 1e7)), abs=0.01)
+    assert led.anchor_note.startswith("zero at DC: read above its first pole "
+                                      "at 10 Hz")
+    assert sorted(round(e.f0_hz) for e in led.entries[1:]) == [1000, 10000000]
+    # a first pole near the crossover leaves no flat part to anchor on
+    with pytest.raises(ValueError, match="no flat part"):
+        margin_ledger(_Rat(-5 * -3e5 * -1e7, poles=[-1e5, -3e5, -1e7],
+                           zeros=[0.0]))
+    with pytest.raises(ValueError, match="one root at the origin"):
+        margin_ledger(_Rat(1e12, poles=[0.0, 0.0, -1e6]))
+
+
+def test_a_wide_spread_of_roots_is_not_an_origin_root():
+    """A 7 Hz pole under a 7.7 THz zero is twelve decades, not a root at
+    the origin: the ledger read it as one and refused."""
+    p, z = [-7.0, -2e6], [-7.7e12]
+    led = margin_ledger(_Rat(_stb_gain(3e5, p, z), poles=p, zeros=z))
+    assert led.anchor_note == "" and led.pm_deg is not None
+    assert led.pm_deg == pytest.approx(
+        180 - np.degrees(np.arctan(led.f_unity_hz / 7)
+                         + np.arctan(led.f_unity_hz / 2e6)), abs=0.01)

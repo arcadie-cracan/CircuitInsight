@@ -1,0 +1,49 @@
+// tb_cb_cas.scs (SKY130) -- after Hurst et al. 2004: Fig. 3(a): the input pair cascoded by M7, Cc to the cascode node B.
+// Fully differential two-stage OTA of the fdota bench, flattened; open-loop DM gain
+// vod/vd, inputs at 0.9 V +- vd/2, no DC loop (the circuit is symmetric). Written by make_decks.py.
+simulator lang=spectre
+global 0
+parameters temperature=27 cc=3p
+include "<pdk-models>" section=tt
+
+MNB (vbn vbn 0 0) nfet_01v8 w=(40u) l=1u as=10.6p ad=10.6p ps=80.53u pd=80.53u nrd=0.008500 nrs=0.008500 m=2
+MN2 (tail vbn 0 0) nfet_01v8 w=(40u) l=1u as=10.6p ad=10.6p ps=80.53u pd=80.53u nrd=0.008500 nrs=0.008500 m=2
+MPLP (ap vcmfb vdd vdd) pfet_01v8 w=(40u) l=2u as=10.6p ad=10.6p ps=80.53u pd=80.53u nrd=0.008500 nrs=0.008500 m=2
+MPLN (an vcmfb vdd vdd) pfet_01v8 w=(40u) l=2u as=10.6p ad=10.6p ps=80.53u pd=80.53u nrd=0.008500 nrs=0.008500 m=2
+MP2P (outp ap vdd vdd) pfet_01v8 w=(40u) l=1u as=10.6p ad=10.6p ps=80.53u pd=80.53u nrd=0.008500 nrs=0.008500 m=4
+MN3P (outp vbn 0 0) nfet_01v8 w=(40u) l=1u as=10.6p ad=10.6p ps=80.53u pd=80.53u nrd=0.008500 nrs=0.008500 m=4
+MP2N (outn an vdd vdd) pfet_01v8 w=(40u) l=1u as=10.6p ad=10.6p ps=80.53u pd=80.53u nrd=0.008500 nrs=0.008500 m=4
+MN3N (outn vbn 0 0) nfet_01v8 w=(40u) l=1u as=10.6p ad=10.6p ps=80.53u pd=80.53u nrd=0.008500 nrs=0.008500 m=4
+MNT (ctail vbn 0 0) nfet_01v8 w=(40u) l=1u as=10.6p ad=10.6p ps=80.53u pd=80.53u nrd=0.008500 nrs=0.008500 m=1
+MNS (vcmfb vcms ctail 0) nfet_01v8 w=(40u) l=2u as=10.6p ad=10.6p ps=80.53u pd=80.53u nrd=0.008500 nrs=0.008500 m=1
+MNR (dumm vcmref ctail 0) nfet_01v8 w=(40u) l=2u as=10.6p ad=10.6p ps=80.53u pd=80.53u nrd=0.008500 nrs=0.008500 m=1
+MPA (vcmfb vcmfb vdd vdd) pfet_01v8 w=(40u) l=2u as=10.6p ad=10.6p ps=80.53u pd=80.53u nrd=0.008500 nrs=0.008500 m=1
+MPB (dumm dumm vdd vdd) pfet_01v8 w=(40u) l=2u as=10.6p ad=10.6p ps=80.53u pd=80.53u nrd=0.008500 nrs=0.008500 m=1
+MN1P (bp inp tail 0) nfet_01v8 w=(40u) l=2u as=10.6p ad=10.6p ps=80.53u pd=80.53u nrd=0.008500 nrs=0.008500 m=1
+MN1N (bn inn tail 0) nfet_01v8 w=(40u) l=2u as=10.6p ad=10.6p ps=80.53u pd=80.53u nrd=0.008500 nrs=0.008500 m=1
+M7P (ap vgg bp 0) nfet_01v8 w=(40u) l=1u as=10.6p ad=10.6p ps=80.53u pd=80.53u nrd=0.008500 nrs=0.008500 m=1
+M7N (an vgg bn 0) nfet_01v8 w=(40u) l=1u as=10.6p ad=10.6p ps=80.53u pd=80.53u nrd=0.008500 nrs=0.008500 m=1
+CCP (bp outp) capacitor c=cc
+CCN (bn outn) capacitor c=cc
+VGG (vgg 0) vsource dc=1.15 type=dc
+IB (vdd vbn) isource dc=40u type=dc
+CLP (outp 0) capacitor c=5p
+CLN (outn 0) capacitor c=5p
+RCMA (outp vcms) resistor r=1M
+RCMB (outn vcms) resistor r=1M
+CCMA (outp vcms) capacitor c=200f
+CCMB (outn vcms) capacitor c=200f
+VSUP (vdd 0) vsource dc=1.8 type=dc
+VCM (vcm 0) vsource dc=0.9 type=dc
+VCMR (vcmref 0) vsource dc=0.9 type=dc
+VIND (vd 0) vsource dc=0 mag=1 type=dc
+EP (inp vcm vd 0) vcvs gain=0.5
+EN (inn vcm vd 0) vcvs gain=-0.5
+EOD (vod 0 outp outn) vcvs gain=1
+
+simulatorOptions options psfversion="1.4.0" temp=27 tnom=27 gmin=1e-12 rforce=1 \
+    maxnotes=5 maxwarns=5 digits=5 cols=80 pivrel=1e-3
+dcOp dc write="spectre.dc" maxiters=150 maxsteps=10000 annotate=status
+dcOpInfo info what=oppoint where=rawfile
+ac ac start=1 stop=10G dec=40 annotate=status
+saveOptions options save=allpub

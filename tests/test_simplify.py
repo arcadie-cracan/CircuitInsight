@@ -188,6 +188,7 @@ def test_degenerate_prune_candidate_is_rejected_not_a_crash():
     assert np.all(np.isnan(out.real))
 
 
+@pytest.mark.slow
 def test_free_terms_are_harvested_past_a_phase_limited_ladder():
     """fc field report: Z at net1 kept '187.6 n + gm' although the
     numeral sits 1900x below gm. The shared-eps ladder coupled every
@@ -219,3 +220,33 @@ def test_free_terms_are_harvested_past_a_phase_limited_ladder():
     z0 = rs.tf.dc_gain()
     prod = sp.simplify(z0 * sp.Symbol("gm_I0_NM6", positive=True))
     assert prod.free_symbols == set() and abs(float(prod) - 1) < 1e-9
+
+
+def test_ring_term_values_match_the_exact_evaluation(resistive_ladder):
+    """The fast valuation of a ZZ[gens] Poly gives the old 30-digit path's
+    terms, in the same order, and the same values."""
+    from circuitinsight.analysis import simplify as S
+    tf = resistive_ladder(4).tf("V1", "n4")
+    subs = tf._subs_map()
+    for poly in tf.num_den:
+        fast = S._term_values_ring(poly, subs)
+        assert fast is not None
+        saved, S._term_values_ring = S._term_values_ring, lambda *a: None
+        try:
+            slow = S._term_values(poly, subs)
+        finally:
+            S._term_values_ring = saved
+        assert set(fast) == set(slow)
+        for k in slow:
+            assert fast[k][0] == slow[k][0]
+            assert np.allclose(fast[k][1], slow[k][1], rtol=1e-12)
+
+
+def test_a_ladder_simplifies_without_factoring_hundreds_of_terms(resistive_ladder):
+    """A 6-stage ladder keeps 86 of its 233 denominator terms within
+    1.94 dB, a sum no factored form makes readable; simplify still
+    meets its budget."""
+    tf = resistive_ladder(6).tf("V1", "n6")
+    sim = tf.simplify(mag_tol_db=20 * np.log10(1.25), phase_tol_deg=14,
+                      fmin=1, fmax=1e3)
+    assert abs(sim.achieved_mag_err_db) <= 20 * np.log10(1.25)

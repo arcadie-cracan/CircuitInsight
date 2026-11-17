@@ -140,6 +140,7 @@ def _miller_session():
     return c
 
 
+@pytest.mark.slow
 def test_reduced_tf_lowers_the_pole_count():
     """Simplify never lowers order; reduced_tf does, by dropping parasitic caps.
     Keeping only Cc+CL yields the 2nd-order Miller form (eq 2)."""
@@ -165,6 +166,7 @@ def test_reduced_tf_lowers_the_pole_count():
     assert not any(x.startswith(("cgs_", "cgd_", "cdb_")) for x in syms)
 
 
+@pytest.mark.slow
 def test_reduce_solve_reports_honest_band_error():
     c = _miller_session()
     keep = ["gm_I0_MN1", "gm_I0_MP2", "I0_Cc", "CL",

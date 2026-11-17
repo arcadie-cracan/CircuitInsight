@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import os
+
 from PySide6.QtCore import QSettings
 from PySide6.QtWidgets import QFileDialog, QMessageBox
 
@@ -19,8 +21,11 @@ from PySide6.QtWidgets import QFileDialog, QMessageBox
 class PersistenceMixin:
     # ------------------------------------------------------- QSettings
     def _settings(self) -> QSettings:
-        if self.settings_path:
-            return QSettings(self.settings_path, QSettings.IniFormat)
+        # the variable lets the test suite keep every window off the user's
+        # real settings, including the ones it builds with no settings_path
+        path = self.settings_path or os.environ.get("CIRCUITINSIGHT_SETTINGS")
+        if path:
+            return QSettings(path, QSettings.IniFormat)
         return QSettings("CircuitInsight", "desktop")
 
     def _restore_settings(self):

@@ -1,0 +1,1344 @@
+HEADER
+"PSFversion" "1.00"
+"simulator" "spectre"
+"version" "25.1.0.235.isr5"
+"date" "1:11:52 PM, Sun Nov 8, 2026"
+"design" "// tb_p_1m.scs (SKY130) -- after Carvajal et al. 2005. Written by make_decks.py."
+"analysis type" "info"
+"analysis name" "dcOpInfo"
+"analysis description" "Circuit Information"
+"xVecSorted" "unknown"
+"tolerance.relative" 1.000000000000000e-03
+"AnalysisName" "DC"
+"AnalysisType" "dcOp"
+"OpPointTemp.Value" 2.700000000000000e+01
+"OpPointTemp.Units" "C"
+TYPE
+"bsim4" STRUCT(
+"trise" FLOAT DOUBLE PROP(
+"units" "C"
+"description" "Temperature rise from ambient"
+)
+"dtemp" FLOAT DOUBLE PROP(
+"units" "C"
+"description" "Alias for trise"
+)
+"ids" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Resistive drain-to-source current"
+)
+"vgs" FLOAT DOUBLE PROP(
+"units" "V"
+"description" "Gate-source voltage"
+)
+"vds" FLOAT DOUBLE PROP(
+"units" "V"
+"description" "Drain-source voltage"
+)
+"vbs" FLOAT DOUBLE PROP(
+"units" "V"
+"description" "Bulk-source voltage"
+)
+"vgd" FLOAT DOUBLE PROP(
+"units" "V"
+"description" "Gate-drain voltage"
+)
+"vdb" FLOAT DOUBLE PROP(
+"units" "V"
+"description" "Drain-bulk voltage"
+)
+"vgb" FLOAT DOUBLE PROP(
+"units" "V"
+"description" "Gate-bulk voltage"
+)
+"vth" FLOAT DOUBLE PROP(
+"units" "V"
+"description" "Threshold voltage (alias=lv9)"
+)
+"vdsat" FLOAT DOUBLE PROP(
+"units" "V"
+"description" "Drain-source saturation voltage (alias=lv10)"
+)
+"gm" FLOAT DOUBLE PROP(
+"units" "S"
+"description" "Common-source transconductance (alias=lx7)"
+)
+"gds" FLOAT DOUBLE PROP(
+"units" "S"
+"description" "Common-source output conductance (alias=lx8)"
+)
+"gmbs" FLOAT DOUBLE PROP(
+"units" "S"
+"description" "Body-transconductance (alias=lx9)"
+)
+"betaeff" FLOAT DOUBLE PROP(
+"units" "A/V^2"
+"description" "Effective beta (alias LV21)"
+)
+"pro_Gamma" FLOAT DOUBLE PROP(
+"description" "Gamma"
+)
+"cjd" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Drain-bulk junction capacitance (alias=lx29)"
+)
+"cjs" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Source-bulk junction capacitance (alias=lx28)"
+)
+"cgg" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Total gate capacitance, including intrinsic, overlap and fringing components (alias=lx82)"
+)
+"cgd" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Total gate-to-drain capacitance, including intrinsic, overlap, and fringing components (alias=lx83)"
+)
+"cgs" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Total gate-to-source capacitance, including intrinsic, overlap, and fringing components (alias=lx84)"
+)
+"cgb" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Total gate-to-bulk capacitance, including intrinsic and overlap components"
+)
+"cdg" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Total drain-to-gate capacitance, including intrinsic, overlap, and fringing components (alias=lx87)"
+)
+"cdd" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Drain capacitance, including intrinsic, overlap, and fringing components"
+)
+"cds" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Total drain-to-source capacitance (alias=lx86)"
+)
+"cdb" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Intrinsic drain-to-bulk capacitance"
+)
+"csg" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Total source-to-gate capacitance, including intrinsic, overlap, and fringing components"
+)
+"csd" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Total source-to-drain capacitance"
+)
+"css" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Source capacitance, including intrinsic, overlap, and fringing components"
+)
+"csb" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Intrinsic source-to-bulk capacitance"
+)
+"cbg" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Total bulk-to-gate capacitance, including intrinsic and overlap components (alias=lx88)"
+)
+"cbd" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Intrinsic bulk-to-drain capacitance"
+)
+"cbs" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Intrinsic bulk-to-source capacitance"
+)
+"cbb" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Bulk capacitance, including intrinsic and overlap components"
+)
+"covlgs" FLOAT DOUBLE PROP(
+"units" "F/m"
+"description" "Gate-source overlap and fringing capacitances (alias=lv36)"
+)
+"covlgd" FLOAT DOUBLE PROP(
+"units" "F/m"
+"description" "Gate-drain overlap and fringing capacitances (alias=lv37)"
+)
+"covlgb" FLOAT DOUBLE PROP(
+"units" "F/m"
+"description" "Gate-bulk overlap capacitances (alias=lv38)"
+)
+"cggbo" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "CGGBO = dQg/dVg intrinsic gate capacitance (alias=lx18)"
+)
+"cgdbo" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "CGDBO = -dQg/dVd intrinsic gate-to-drain capacitance (alias=lx19)"
+)
+"cgsbo" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "CGSBO = -dQg/dVs intrinsic gate-to-source capacitance (alias=lx20)"
+)
+"cbgbo" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "CBGBO = -dQb/dVg intrinsic bulk-to-gate capacitance (alias=lx21)"
+)
+"cbdbo" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "CBDBO = -dQb/dVd intrinsic bulk-to-drain capacitance (alias=lx22)"
+)
+"cbsbo" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "CBSBO = -dQb/dVs intrinsic bulk-to-source capacitance (alias=lx23)"
+)
+"cdgbo" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "CDGBO = -dQd/dVg intrinsic drain-to-gate capacitance (alias=lx32)"
+)
+"cddbo" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "CDDBO = dQd/dVd intrinsic drain capacitance (alias=lx33)"
+)
+"cdsbo" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "CDSBO = -dQd/dVs intrinsic drain-to-source capacitance (alias=lx34)"
+)
+"ron" FLOAT DOUBLE PROP(
+"units" "Ohm"
+"description" "On-resistance, includes the parasitical rs and rd"
+)
+"id" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Resistive drain current"
+)
+"ig" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Total DC gate current"
+)
+"is" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Total DC source current"
+)
+"ib" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Total DC bulk current"
+)
+"ibulk" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Resistive bulk current"
+)
+"pwr" FLOAT DOUBLE PROP(
+"units" "W"
+"description" "Power at op point"
+)
+"gmoverid" FLOAT DOUBLE PROP(
+"units" "1/V"
+"description" "Gm/Ids"
+)
+"rdeff" FLOAT DOUBLE PROP(
+"units" "Ohm"
+"description" "Effective drain resistance"
+)
+"rseff" FLOAT DOUBLE PROP(
+"units" "Ohm"
+"description" "Effective source resistance"
+)
+"rgbd" FLOAT DOUBLE PROP(
+"units" "Ohm"
+"description" "Gate bias-dependent resistance"
+)
+"igidl" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Gate-induced drain leakage current (alias=lx70)"
+)
+"igisl" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Gate-induced source leakage current"
+)
+"igdt" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Gate Dielectric tunneling current (alias=lx71)"
+)
+"igd" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Gate-to-drain tunneling current (alias=lx39)"
+)
+"igs" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Gate-to-source tunneling current (alias=lx38)"
+)
+"igb" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Gate-to-bulk tunneling current (alias=lx66)"
+)
+"igbacc" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Gate-to-bulk tunneling current determined by ECB (alias=lx73)"
+)
+"igbinv" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Gate-to-bulk tunneling current determined by EVB (alias=lx74)"
+)
+"igcs" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Gate-to-channel (source side) tunneling current (alias=lx67)"
+)
+"igcd" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Gate-to-channel (drain side) tunneling current (alias=lx68)"
+)
+"isub" FLOAT DOUBLE PROP(
+"units" "A"
+"description" " Substrate current ( alias to LX69 )"
+)
+"gbs" FLOAT DOUBLE PROP(
+"units" "S"
+"description" "Bulk-source diode conductance (alias=lx11)"
+)
+"gbd" FLOAT DOUBLE PROP(
+"units" "S"
+"description" "Bulk-drain diode conductance (alias=lx10)"
+)
+"qg" FLOAT DOUBLE PROP(
+"units" "Coul"
+"description" "Total gate charge, including intrinsic, overlap and fringing components"
+)
+"qd" FLOAT DOUBLE PROP(
+"units" "Coul"
+"description" "Total drain charge, including intrinsic, overlap and fringing components"
+)
+"qs" FLOAT DOUBLE PROP(
+"units" "Coul"
+"description" "Total source charge, including intrinsic, overlap and fringing components"
+)
+"qb" FLOAT DOUBLE PROP(
+"units" "Coul"
+"description" "Total bulk charge, including intrinsic and overlap components"
+)
+"qjd" FLOAT DOUBLE PROP(
+"units" "Coul"
+"description" "Drain-bulk junction charge"
+)
+"qjs" FLOAT DOUBLE PROP(
+"units" "Coul"
+"description" "Source-bulk junction charge"
+)
+"qgdovl" FLOAT DOUBLE PROP(
+"units" "Coul"
+"description" "Gate-drain overlap and fringing charge"
+)
+"qgsovl" FLOAT DOUBLE PROP(
+"units" "Coul"
+"description" "Gate-source overlap and fringing charge"
+)
+"qgi" FLOAT DOUBLE PROP(
+"units" "Coul"
+"description" "Intrinsic gate charge"
+)
+"qdi" FLOAT DOUBLE PROP(
+"units" "Coul"
+"description" "Intrinsic drain charge"
+)
+"qinv" FLOAT DOUBLE PROP(
+"units" "Coul"
+"description" "Inversion charge"
+)
+"qsi" FLOAT DOUBLE PROP(
+"units" "Coul"
+"description" "Intrinsic source charge"
+)
+"qbi" FLOAT DOUBLE PROP(
+"units" "Coul"
+"description" "Intrinsic bulk charge"
+)
+"vfbeff" FLOAT DOUBLE PROP(
+"units" "V"
+"description" "Effective Flat-band voltage"
+)
+"ide" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Total DC drain current"
+)
+"ige" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Total DC gate current"
+)
+"ise" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Total DC source current"
+)
+"ibe" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Total DC bulk current"
+)
+"idb" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "DC drain-bulk current"
+)
+"isb" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "DC source-bulk current"
+)
+"vsb" FLOAT DOUBLE PROP(
+"units" "V"
+"description" "Source-bulk DC voltage"
+)
+"gmb" FLOAT DOUBLE PROP(
+"units" "S"
+"description" "DC bulk transconductance"
+)
+"vgt" FLOAT DOUBLE PROP(
+"units" "V"
+"description" "effective gate drive voltage including back bias and drain bias effects"
+)
+"vth_drive" FLOAT DOUBLE PROP(
+"units" "V"
+"description" "effective gate drive voltage including back bias and drain bias effects. Alias for Vgt"
+)
+"vdss" FLOAT DOUBLE PROP(
+"units" "V"
+"description" "Drain saturation voltage at actual bias"
+)
+"vsat_marg" FLOAT DOUBLE PROP(
+"units" "V"
+"description" "Vds margin"
+)
+"vdsat_marg" FLOAT DOUBLE PROP(
+"units" "V"
+"description" "Vds margin"
+)
+"self_gain" FLOAT DOUBLE PROP(
+"description" "Transistor self gain"
+)
+"rout" FLOAT DOUBLE PROP(
+"units" "Ohm"
+"description" "AC output resistor. The parasitical rs and rd are excluded"
+)
+"beff" FLOAT DOUBLE PROP(
+"units" "A/V^2"
+"description" "Gain factor in saturation"
+)
+"fug" FLOAT DOUBLE PROP(
+"units" "Hz"
+"description" "Unity current gain frequency at actual bias"
+)
+"ft" FLOAT DOUBLE PROP(
+"units" "Hz"
+"description" "Unity current gain frequency at actual bias"
+)
+"rgate" FLOAT DOUBLE PROP(
+"units" "Ohm"
+"description" "MOS gate resistance"
+)
+"vearly" FLOAT DOUBLE PROP(
+"units" "V"
+"description" "Equivalent early voltage"
+)
+"Tk" FLOAT DOUBLE PROP(
+"units" "K"
+"description" "Absolute Device temperature including self-heating"
+)
+"Dtsh" FLOAT DOUBLE PROP(
+"units" "K"
+"description" "Device temperature rise due to self-heating"
+)
+"Iavl" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Weak avalanche current"
+)
+"vth0" FLOAT DOUBLE PROP(
+"units" "V"
+"description" "Zero-bias threshold voltage, excluding back-bias (body effect) and drain-bias effect (DIBL)"
+)
+"go" FLOAT DOUBLE PROP(
+"units" "S"
+"description" "Common-source output conductance"
+)
+"co" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Output Drain-Source capacitance"
+)
+"cm" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Capacitance element 1 for QS model"
+)
+"cmb" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Capacitance element 2 for QS model"
+)
+"cmx" FLOAT DOUBLE PROP(
+"units" "F"
+"description" "Capacitance element 3 for QS model"
+)
+"tau1" FLOAT DOUBLE PROP(
+"units" "s"
+"description" "Time constant related to NQS first frequency pole"
+)
+"fqslim" FLOAT DOUBLE PROP(
+"units" "Hz"
+"description" "QS model frequency limit"
+)
+"gmoveri" FLOAT DOUBLE PROP(
+"units" "1/V"
+"description" "Gm/Ids"
+)
+"ueff" FLOAT DOUBLE PROP(
+"description" "ueff"
+)
+"OPdef" INT LONG PROP(
+"units" ""
+"description" "1: Device Physics notation. 2: Circuit Simulator notation"
+)
+"Ctype" INT LONG PROP(
+"units" ""
+"description" "Flag for channel type of MOSFET. 1: NMOS. -1: PMOS"
+)
+"SDint" INT LONG PROP(
+"units" ""
+"description" "Flag for source-drain interchange. 1: No S-D interchange, -1: S-D interchange"
+)
+"region" INT BYTE PROP(
+"description" "Estimated operating region. %Z outputs the number (0-4) in a rawfile"
+)
+"reversed" INT BYTE PROP(
+"description" "Reverse mode indicator"
+)
+"SDop" INT BYTE PROP(
+"description" "Operation mode related to channel type and drain-source voltage sign"
+)
+) PROP(
+"key" "inst"
+)
+"isource" STRUCT(
+"i" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Current through the source"
+)
+"v" FLOAT DOUBLE PROP(
+"units" "V"
+"description" "Voltage across the source"
+)
+"pwr" FLOAT DOUBLE PROP(
+"units" "W"
+"description" "Power dissipation"
+)
+) PROP(
+"key" "inst"
+)
+"vsource" STRUCT(
+"v" FLOAT DOUBLE PROP(
+"units" "V"
+"description" "Voltage across the source"
+)
+"i" FLOAT DOUBLE PROP(
+"units" "A"
+"description" "Current through the source"
+)
+"pwr" FLOAT DOUBLE PROP(
+"units" "W"
+"description" "Power dissipation"
+)
+) PROP(
+"key" "inst"
+)
+VALUE
+"MB.msky130_fd_pr__nfet_01v8" "bsim4" (
+0.000000000000000e+00
+0.000000000000000e+00
+4.999999855092635e-05
+7.193800043692156e-01
+7.193800043692156e-01
+0.000000000000000e+00
+0.000000000000000e+00
+7.193800043692156e-01
+7.193800043692156e-01
+6.063946920566222e-01
+1.150518912122424e-01
+7.115819846117448e-04
+7.192584856805199e-06
+1.527364523983422e-04
+7.095028804333402e-03
+0.000000000000000e+00
+1.824837066431454e-15
+2.858793456010918e-15
+3.710882656962838e-14
+-2.933278540932206e-15
+-3.083368489772553e-14
+-3.341863130970644e-15
+-1.297048447626451e-14
+2.958920449605487e-15
+1.251030321951220e-14
+-2.498739192853184e-15
+-1.794007332684395e-14
+-2.012702333922693e-17
+2.169941584310083e-14
+-3.739215492917653e-15
+-6.198268766519926e-15
+-5.514885334053946e-18
+-3.376034164887502e-15
+9.579817816741482e-15
+2.955762000000000e-15
+2.955762000000000e-15
+4.802418400000001e-20
+3.119725454544438e-14
+2.248345906779353e-17
+-2.787792289772553e-14
+-6.198220742335926e-15
+-5.514885334053946e-18
+-3.376034164887502e-15
+-1.001472247626451e-14
+3.158449605487355e-18
+1.251030321951220e-14
+1.438760050435817e+04
+4.999999856124002e-05
+nan
+nan
+nan
+-1.031367115366714e-14
+3.596899918344562e-05
+1.423164010468879e+01
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+3.136711595651894e-16
+1.299067923533335e-12
+1.000000000135583e-12
+2.677357602456368e-14
+-1.334035807417640e-15
+-6.553493538676546e-15
+-1.888604667846949e-14
+-1.622582293795698e-15
+1.304337640800844e-26
+0.000000000000000e+00
+0.000000000000000e+00
+2.464722539645162e-14
+-2.956618101213337e-15
+0.000000000000000e+00
+-4.427177458189142e-15
+-1.726342983704914e-14
+-7.283896466585895e-01
+5.000000000000004e-05
+-0.000000000000000e+00
+-4.999999927030635e-05
+-7.296936755046326e-13
+7.293800043418848e-13
+-5.927056642849349e-24
+-0.000000000000000e+00
+1.527364523983422e-04
+1.129853123125933e-01
+nan
+1.150518912122424e-01
+6.043281131569731e-01
+nan
+9.893272012473901e+01
+1.390320753816146e+05
+7.833503091565264e-03
+3.051882819673711e+09
+nan
+0.000000000000000e+00
+6.951603769080734e+00
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+3.394020316824629e-02
+2147483647
+2147483647
+2147483647
+2
+0
+-1
+) PROP(
+"model" "MB.sky130_fd_pr__nfet_01v8__model.5"
+)
+"M1.msky130_fd_pr__nfet_01v8" "bsim4" (
+0.000000000000000e+00
+0.000000000000000e+00
+2.968847434199190e-04
+7.193800043692156e-01
+8.830134225487128e-01
+0.000000000000000e+00
+-1.636334181794973e-01
+8.830134225487128e-01
+7.193800043692156e-01
+5.881005078366726e-01
+1.189972134502484e-01
+4.158059544741338e-03
+3.387126171321158e-05
+9.049026770668650e-04
+3.604604953873556e-02
+0.000000000000000e+00
+8.468622639404652e-15
+1.429396728058666e-14
+1.876213104128203e-13
+-1.477088393342630e-14
+-1.544203099714147e-13
+-1.843011650797937e-14
+-6.582700481589296e-14
+1.481170099494479e-14
+6.389613342521146e-14
+-1.288082960426330e-14
+-9.123114768605180e-14
+-2.001552340171264e-17
+1.105435721258671e-13
+-1.929240891641356e-14
+-3.056315791087560e-14
+-2.080153811678089e-17
+-2.001939557966384e-14
+5.060335502865623e-14
+1.477881000000000e-14
+1.477881000000000e-14
+4.802418400000001e-20
+1.580636423886364e-13
+7.926066573695825e-18
+-1.396414999714147e-13
+-3.056310988669160e-14
+-2.080153811678089e-17
+-2.001939557966384e-14
+-5.104819481589296e-14
+3.289099494479770e-17
+6.389613342521147e-14
+2.974263387121120e+03
+2.968847469063437e-04
+nan
+nan
+nan
+-3.486424697695286e-12
+2.621532164682790e-04
+1.400563564446997e+01
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+3.476424697709984e-12
+1.299067923931101e-12
+1.000000000001016e-12
+1.396066969703093e-13
+-3.844163076855765e-15
+-3.432469517494233e-14
+-1.014378387185112e-13
+-9.550797799508372e-15
+7.009008753811987e-25
+0.000000000000000e+00
+0.000000000000000e+00
+1.313933892172251e-13
+-1.581326807328947e-14
+0.000000000000000e+00
+-2.369311477186963e-14
+-9.188700637206600e-14
+-7.793386674775062e-01
+2.968847486723706e-04
+-0.000000000000000e+00
+-2.968847443029325e-04
+-4.369438120047860e-12
+8.930134224773189e-13
+-6.369944954755049e-23
+-0.000000000000000e+00
+9.049026770668650e-04
+1.312794965325430e-01
+nan
+1.189972134502484e-01
+7.640162090984645e-01
+nan
+1.227606925288961e+02
+2.952355328440414e+04
+3.445276474232516e-02
+3.527188509449831e+09
+nan
+0.000000000000000e+00
+8.765092696755666e+00
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+3.438582163650244e-02
+2147483647
+2147483647
+2147483647
+2
+0
+-1
+) PROP(
+"model" "M1.sky130_fd_pr__nfet_01v8__model.5"
+)
+"M4.msky130_fd_pr__pfet_01v8_lvt" "bsim4" (
+0.000000000000000e+00
+0.000000000000000e+00
+-1.287568785948076e-04
+-5.333765729630533e-01
+-3.503631504143404e-01
+0.000000000000000e+00
+-1.830134225487129e-01
+-3.503631504143404e-01
+-5.333765729630533e-01
+-3.476379699527031e-01
+-1.953945082638987e-01
+1.050757198126247e-03
+1.352246205410660e-04
+1.851086874727496e-04
+6.348909569216442e-03
+0.000000000000000e+00
+7.810640148569156e-15
+9.566201839956541e-15
+6.450265379687346e-14
+-8.841303751291358e-16
+-4.781536344647412e-14
+-1.580315997527021e-14
+-1.897595129832874e-14
+9.128863850762400e-16
+2.253627387212948e-14
+-4.473208958876975e-15
+-2.786229346178659e-14
+3.126092782615547e-17
+3.449215439002421e-14
+-6.661121856063777e-15
+-1.766440903675813e-14
+-6.001693777325973e-17
+-9.213064815679573e-15
+2.693749079021097e-14
+8.000000000000000e-16
+8.000000000000000e-16
+3.740000000000000e-20
+6.290261639687347e-14
+-8.413037512913581e-17
+-4.701536344647412e-14
+-1.766437163675813e-14
+-6.001693777325973e-17
+-9.213064815679573e-15
+-1.817595129832874e-14
+1.128863850762401e-16
+2.253627387212948e-14
+2.721121809087328e+03
+-1.287568786048072e-04
+nan
+nan
+nan
+9.999516531004296e-15
+4.511166562549702e-05
+8.160784958393835e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+7.056250849941470e-25
+1.283623101170656e-12
+1.000013712299481e-12
+-6.641361429987825e-14
+-1.712642742630430e-16
+4.460459583541350e-15
+6.212441899059994e-14
+3.022536308901031e-15
+-2.154710886702570e-26
+0.000000000000000e+00
+0.000000000000000e+00
+-6.584048235518500e-14
+2.704861296599017e-15
+0.000000000000000e+00
+4.033758325149361e-15
+5.910186273343662e-14
+-9.494895423255756e-01
+-1.287568793055335e-04
+-0.000000000000000e+00
+1.287568789451708e-04
+3.603626669363353e-13
+3.603626669340165e-13
+-2.891258343851178e-24
+-0.000000000000000e+00
+1.851086874727496e-04
+-1.857386030103502e-01
+nan
+-1.953945082638987e-01
+1.549686421504417e-01
+nan
+7.770457731158101e+00
+7.395103021910957e+03
+7.464420349942246e-03
+2.592656150207704e+09
+nan
+0.000000000000000e+00
+9.521703872441749e-01
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+6.698717875256235e-03
+2147483647
+2147483647
+2147483647
+2
+0
+-1
+) PROP(
+"model" "M4.sky130_fd_pr__pfet_01v8_lvt__model.7"
+)
+"M2.msky130_fd_pr__nfet_01v8" "bsim4" (
+0.000000000000000e+00
+0.000000000000000e+00
+1.681292026036779e-04
+9.169865774512872e-01
+3.315742232286424e-01
+-8.830134225487128e-01
+5.854123542226448e-01
+1.214587645777355e+00
+1.800000000000000e+00
+7.833073814409648e-01
+1.302763437450633e-01
+2.099364478081486e-03
+7.092025115888730e-05
+3.074358265134849e-04
+1.742331747158184e-02
+0.000000000000000e+00
+2.472243447008775e-15
+2.822874213090917e-15
+4.641938166454167e-14
+-5.156618264048848e-15
+-3.766556725309057e-14
+-3.597196147402246e-15
+-1.727623085348791e-14
+5.356880200581372e-15
+1.385300757028196e-14
+-1.933656917375423e-15
+-2.292816315976027e-14
+4.205982610108288e-17
+2.570912169029418e-14
+-2.823018356634989e-15
+-6.214987651293480e-15
+-2.423217626336066e-16
+-1.896562007485571e-15
+8.353871421412658e-15
+4.926270000000000e-15
+4.926270000000000e-15
+3.302418400000000e-20
+3.656680864035767e-14
+-2.303482640488482e-16
+-3.273929725309057e-14
+-6.214954627109480e-15
+-2.423217626336066e-16
+-1.896562007485571e-15
+-1.234996085348791e-14
+4.306102005813720e-16
+1.385300757028196e-14
+1.972139390979239e+03
+1.681292026136782e-04
+nan
+nan
+nan
+-2.000030736515218e-14
+5.574730977634191e-05
+1.248661413704678e+01
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+3.073651861701126e-19
+1.000000000001016e-12
+1.000000000000000e-12
+4.816590929540000e-14
+-2.509951102489820e-15
+-6.788041786584418e-15
+-3.886791640632577e-14
+-4.058572537358601e-15
+-3.183599266603849e-15
+0.000000000000000e+00
+0.000000000000000e+00
+4.076462706673146e-14
+-3.684624321612034e-15
+0.000000000000000e+00
+-5.454317586287314e-15
+-3.162568515883211e-14
+-7.911400980439162e-01
+1.681292041598401e-04
+-0.000000000000000e+00
+-1.681292020422387e-04
+-2.117601375638280e-12
+1.224587645733505e-12
+8.930134225131186e-13
+8.830134225487128e-01
+3.074358265134849e-04
+1.336791960103224e-01
+nan
+1.302763437450633e-01
+2.012978794835791e-01
+nan
+2.960176316040029e+01
+1.410034487553681e+04
+1.881678848326196e-02
+7.197946677808349e+09
+nan
+0.000000000000000e+00
+2.370679762303283e+00
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+3.420387916033951e-02
+2147483647
+2147483647
+2147483647
+2
+0
+-1
+) PROP(
+"model" "M2.sky130_fd_pr__nfet_01v8__model.6"
+)
+"M3.msky130_fd_pr__pfet_01v8_lvt" "bsim4" (
+0.000000000000000e+00
+0.000000000000000e+00
+-1.681278410332993e-04
+-1.800000000000000e+00
+-5.854123542226448e-01
+0.000000000000000e+00
+-1.214587645777355e+00
+-5.854123542226448e-01
+-1.800000000000000e+00
+-2.881503028503575e-01
+-9.708576911824515e-01
+1.150611684840814e-04
+1.888387836290282e-04
+2.244517685198348e-05
+3.214738943947712e-04
+0.000000000000000e+00
+2.611394777143713e-16
+3.587325689987111e-16
+3.992245288211517e-15
+-8.410728003407021e-16
+-3.045158987545570e-15
+-1.060135003252441e-16
+-1.730759497163766e-15
+1.104199900859661e-15
+9.442113853877673e-16
+-3.176517890836629e-16
+-1.946158123659670e-15
+3.798883542657634e-16
+1.999255804958727e-15
+-4.329860355648197e-16
+-3.153276673880804e-16
+-6.430154547847225e-16
+1.016917971990761e-16
+8.566513249737267e-16
+3.000000000000000e-17
+3.000000000000000e-17
+3.740000000000000e-20
+3.932207888211516e-15
+-8.110728003407021e-16
+-3.015158987545570e-15
+-3.152902673880804e-16
+-6.430154547847225e-16
+1.016917971990762e-16
+-1.700759497163766e-15
+1.074199900859661e-15
+9.442113853877671e-16
+3.481947728732795e+03
+-1.681278410432993e-04
+nan
+nan
+nan
+9.999999383618966e-15
+9.842411523552844e-05
+6.843671326350549e-01
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+3.244812202115330e-26
+1.283623101182473e-12
+1.000000017452974e-12
+-7.107824626423520e-15
+1.558715142124021e-15
+2.408118996881876e-15
+3.140990487417623e-15
+1.783099468613602e-16
+-1.335011624894725e-27
+0.000000000000000e+00
+0.000000000000000e+00
+-7.017319677050199e-15
+1.700587459612061e-15
+0.000000000000000e+00
+2.354118996880541e-15
+2.962613220557598e-15
+-1.016713361947168e+00
+-1.681278422141240e-04
+-0.000000000000000e+00
+1.681278416187116e-04
+5.954123535913778e-13
+5.954123535886799e-13
+-4.776961048946759e-24
+-0.000000000000000e+00
+2.244517685198348e-05
+-1.511849697149642e+00
+nan
+-9.708576911824515e-01
+-3.854453369598067e-01
+nan
+6.093089897789102e-01
+5.295522353948698e+03
+1.471134567630793e-04
+4.587031206786089e+09
+nan
+0.000000000000000e+00
+8.903247467660531e-01
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+9.132620010908837e-03
+2147483647
+2147483647
+2147483647
+1
+0
+-1
+) PROP(
+"model" "M3.sky130_fd_pr__pfet_01v8_lvt__model.31"
+)
+"M0.msky130_fd_pr__pfet_01v8_lvt" "bsim4" (
+0.000000000000000e+00
+0.000000000000000e+00
+-1.128761253361093e-03
+-5.854123542226448e-01
+-5.666234270369468e-01
+0.000000000000000e+00
+-1.878892718569802e-02
+-5.666234270369468e-01
+-5.854123542226448e-01
+-3.479308140888023e-01
+-2.335735003333597e-01
+7.616453742840559e-03
+7.519319259167477e-04
+1.251275324096022e-03
+3.285199004024583e-02
+0.000000000000000e+00
+3.512178419128057e-14
+4.783100919972592e-14
+3.588917188777745e-13
+-4.144157293831908e-15
+-2.850595592330686e-13
+-6.968800235087399e-14
+-1.109678136482461e-13
+4.195501738025730e-15
+1.326225052516319e-13
+-2.585019334141152e-14
+-1.639858116094398e-13
+5.180399000519560e-17
+2.025990210973664e-13
+-3.866501347793184e-14
+-8.393809362008866e-14
+-1.031484341990168e-16
+-5.016196711592967e-14
+1.342032091702173e-13
+4.000000000000000e-15
+4.000000000000000e-15
+3.740000000000000e-19
+3.508913448777746e-13
+-1.441572938319079e-16
+-2.810595592330687e-13
+-8.393771962008867e-14
+-1.031484341990168e-16
+-5.016196711592966e-14
+-1.069678136482461e-13
+1.955017380257291e-16
+1.326225052516319e-13
+5.019869572504568e+02
+-1.128761253461115e-03
+nan
+nan
+nan
+1.000224575384995e-13
+6.395825697426568e-04
+6.747621536583736e+00
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+-0.000000000000000e+00
+2.246802453191730e-17
+3.836231011558896e-12
+1.000000297374576e-12
+-3.488088343987375e-13
+-4.459092604723926e-15
+3.015184877414587e-14
+3.231160782293156e-13
+2.311761577068645e-14
+-1.993489912430167e-26
+0.000000000000000e+00
+0.000000000000000e+00
+-3.463918103288837e-13
+1.858336745721973e-14
+0.000000000000000e+00
+2.781019935723535e-14
+2.999982435144286e-13
+-9.494895423255756e-01
+-1.128761254594362e-03
+-0.000000000000000e+00
+1.128761253927716e-03
+6.666458845737790e-13
+6.666234165500130e-13
+-1.598854382223180e-24
+-0.000000000000000e+00
+1.251275324096022e-03
+-2.374815401338425e-01
+nan
+-2.335735003333597e-01
+3.330499267035871e-01
+nan
+1.012917989026022e+01
+1.329907622662530e+03
+4.002878201225019e-02
+3.377610009487771e+09
+nan
+0.000000000000000e+00
+1.501148196651163e+00
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+nan
+6.935003021063391e-03
+2147483647
+2147483647
+2147483647
+2
+0
+-1
+) PROP(
+"model" "M0.sky130_fd_pr__pfet_01v8_lvt__model.7"
+)
+"IPORT" "isource" (
+0.000000000000000e+00
+-1.233376572963053e+00
+-0.000000000000000e+00
+) PROP(
+"model" "isource"
+)
+"ILOAD" "isource" (
+1.000000000000000e-03
+1.233376572963053e+00
+1.233376572963053e-03
+) PROP(
+"model" "isource"
+)
+"IREF" "isource" (
+5.000000000000000e-05
+1.080619995630784e+00
+5.403099978153922e-05
+) PROP(
+"model" "isource"
+)
+"VB3" "vsource" (
+0.000000000000000e+00
+0.000000000000000e+00
+0.000000000000000e+00
+) PROP(
+"model" "vsource"
+)
+"VSET" "vsource" (
+7.000000000000000e-01
+0.000000000000000e+00
+0.000000000000000e+00
+) PROP(
+"model" "vsource"
+)
+"VDD" "vsource" (
+1.800000000000000e+00
+-1.346884752290045e-03
+-2.424392554122080e-03
+) PROP(
+"model" "vsource"
+)
+END

@@ -879,6 +879,16 @@ class MarginsBenchMixin:
         self._on_margins_done(out)
         return out
 
+    def _ml_stability_lines(self, probe) -> list[str]:
+        """The stability conditions of the loop gain on screen, when it is
+        this probe's and was solved with symbols kept. The ledger itself
+        works on the numeric T0, which has no symbols to state them in."""
+        r = getattr(self, "result", None)
+        if r is None or getattr(r, "qty", None) != "T" or \
+                getattr(r, "inp", None) != probe:
+            return []
+        return view.stability_lines(r)
+
     def _on_margins_done(self, out):
         self._tick.stop()
         self._t0 = None
@@ -893,15 +903,27 @@ class MarginsBenchMixin:
         if led.gm_db is not None:
             head.append(f"GM {led.gm_db:.1f} dB at "
                         f"{view.eng(led.f_180_hz, 'Hz')}")
+        ro = getattr(led, "readout", None)
+        if ro is not None:
+            # beside the margins, in the readout's own words: the
+            # closed-loop peak, the vector and delay margins and the
+            # crossover against GBW, which the margins alone hide
+            extra = ro.margin_line(margins=False)
+            if extra:
+                head.append(extra)
         res = [f"{r:.1e}" for r in (led.phase_residual_deg,
                                     led.mag_residual_db) if r is not None]
         stab = getattr(led, "stability", None)
+        warns = list(ro.warnings) if ro is not None else []
         self._ml_head.setText(
             "  /  ".join(head)
             + (f"   (certificate residuals {', '.join(res)})" if res
                else "  no crossing in band")
             + (f"\n{stab['verdict'].upper()}: {stab['reason']}"
-               if stab else ""))
+               if stab else "")
+            + "".join(f"\nWARNING: {w}" for w in warns)
+            + "".join(f"\n{ln}" for ln in self._ml_stability_lines(
+                self.probe_combo.currentText())))
 
         from ...analysis.marginledger import margin_equation_names
 

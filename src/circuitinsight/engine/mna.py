@@ -1,9 +1,12 @@
 """Symbolic Modified Nodal Analysis over sympy.
 
 Builds A(s)·x = z from primitives and extracts a transfer function via
-Cramer's rule with fraction-free determinants (well-suited to symbolic
-matrices). Hybrid numeric-symbolic mode substitutes exact Rationals for all
-symbols not explicitly kept, before the determinants are taken.
+Cramer's rule with division-free determinants (well-suited to symbolic
+matrices): the direct path expands them by minors over a polynomial
+ring (engine/polydet.py), and a matrix that expansion declines takes
+the fraction field. Hybrid numeric-symbolic mode substitutes exact
+Rationals for all symbols not explicitly kept, before the determinants
+are taken.
 """
 from __future__ import annotations
 
@@ -195,6 +198,57 @@ def build_mna(
                      stamp_counts, reciprocal)
 
 
+def _monomials(expr: sp.Expr):
+    """The terms of `expr` as (integer, {symbol: power}) when each is an
+    integer times a product of positive integer powers of symbols, the
+    form a symbolic solve returns; None otherwise."""
+    out = []
+    for t in sp.Add.make_args(expr):
+        c, pw = 1, {}
+        for f in sp.Mul.make_args(t):
+            if f.is_Symbol:
+                pw[f] = pw.get(f, 0) + 1
+            elif f.is_Integer:
+                c *= int(f)
+            elif (f.is_Pow and f.base.is_Symbol and f.exp.is_Integer
+                  and f.exp > 0):
+                pw[f.base] = pw.get(f.base, 0) + int(f.exp)
+            else:
+                return None
+        out.append((c, pw))
+    return out
+
+
+def _poly_in(expr: sp.Expr, s: sp.Symbol) -> sp.Poly | None:
+    """The expanded `expr` as a Poly in s, the Poly that
+    sp.Poly(sp.expand(expr), s) gives, domain included, when `expr` is a
+    sum of integer monomials -- what a symbolic solve returns. It is read
+    term by term into ZZ[s, gens] with the generators in sympy's own
+    order, and the gens are ejected into the domain: no re-expansion and
+    no domain search, which were 9 s of a 9.2 s Poly() on an 8-stage
+    ladder. None for anything else -- rational or float coefficients
+    included: there together() clears the denominators into integer
+    polynomials that the minimal-root extraction relies on, and the
+    caller takes that general path."""
+    mons = _monomials(expr)
+    if mons is not None:
+        from sympy.polys.polyutils import _sort_gens
+
+        gens = _sort_gens([x for x in set().union(*(p for _c, p in mons))
+                           if x != s])
+        acc: dict[tuple, int] = {}
+        for c, p in mons:
+            key = (p.get(s, 0),) + tuple(p.get(g, 0) for g in gens)
+            acc[key] = acc.get(key, 0) + c
+        acc = {k: v for k, v in acc.items() if v}
+        if not acc:
+            return sp.Poly(0, s)
+        if not gens:
+            return sp.Poly.from_dict(acc, s, domain=sp.ZZ)
+        return sp.Poly.from_dict(acc, s, *gens, domain=sp.ZZ).eject(*gens)
+    return None
+
+
 @dataclass
 class TransferFunction:
     expr: sp.Expr                  # N(s)/D(s), cancelled
@@ -204,8 +258,24 @@ class TransferFunction:
 
     @cached_property
     def num_den(self) -> tuple[sp.Poly, sp.Poly]:
-        n, d = sp.fraction(sp.together(self.expr))
-        return sp.Poly(sp.expand(n), self.s), sp.Poly(sp.expand(d), self.s)
+        # A solve returns its answer as polynomial over polynomial already;
+        # there sympy's together() and Poly(expr, s) are the cost, not the
+        # answer: Poly parses every term to find its generators and took
+        # 9 s for the 1597 s-free terms of an 8-stage ladder (624 s at 10
+        # stages) after a 0.08 s solve. Splitting the expanded terms by
+        # their power of s and building from the dict is the same Poly,
+        # domain included, in a tenth of the time. Anything not in that
+        # form takes the general path.
+        s = self.s
+        n, d = sp.fraction(self.expr)
+        pn, pd = _poly_in(n, s), _poly_in(d, s)
+        if pn is None or pd is None:              # not yet expanded
+            n, d = sp.expand(n), sp.expand(d)
+            pn, pd = _poly_in(n, s), _poly_in(d, s)
+        if pn is None or pd is None:
+            n, d = sp.fraction(sp.together(self.expr))
+            return sp.Poly(sp.expand(n), s), sp.Poly(sp.expand(d), s)
+        return pn, pd
 
     def __getstate__(self):
         # derived caches (expanded polynomials, exact coefficients,
@@ -214,16 +284,32 @@ class TransferFunction:
         # what any receiver can recompute
         d = dict(self.__dict__)
         for k in ("num_den", "_exact_coeffs", "_minimal_pz",
-                  "_minimal_exact"):
+                  "_minimal_exact", "_closed_loop_roots", "_dc_gain",
+                  "_step_responses"):
             d.pop(k, None)
         return d
 
     def dc_gain(self) -> sp.Expr:
+        """H(0) as an expression in the kept symbols, simplified once and
+        cached: a solve reads it for its value, its LaTeX and its
+        designer form, and on a hybrid result the simplify is the cost.
+        A ratio with no symbol left is already in lowest terms and is
+        returned as it is. For the number alone use dc_value(), which
+        never simplifies."""
+        got = self.__dict__.get("_dc_gain")
+        if got is None:
+            got = self.__dict__["_dc_gain"] = self._dc_gain_uncached()
+        return got
+
+    def _dc_gain_uncached(self) -> sp.Expr:
         n, d = self.num_den
         if d.eval(0) == 0:
             return sp.zoo
         try:
-            return sp.simplify(n.eval(0) / d.eval(0))
+            r = n.eval(0) / d.eval(0)
+            if not (sp.sympify(r).free_symbols - {self.s}):
+                return r
+            return sp.simplify(r)
         except ZeroDivisionError:
             # a denormal float DC coefficient passes the != 0 guard
             # but still divides as zero in mpmath (seen on a reduced
@@ -235,6 +321,24 @@ class TransferFunction:
             # ratio and overflows converting an mpz to float; the
             # unsimplified quotient is exact and serves every caller
             return n.eval(0) / d.eval(0)
+
+    def dc_value(self) -> complex:
+        """H(0) at the operating point as a number, NaN when the
+        response has no DC value. n(0) and d(0) are substituted and
+        divided in exact arithmetic, then converted: no simplify, and no
+        overflow when both are integers past float range."""
+        n, d = self.num_den
+        subs = self._subs_map()
+        n0 = sp.sympify(n.eval(0)).xreplace(subs)
+        d0 = sp.sympify(d.eval(0)).xreplace(subs)
+        nan = complex(float("nan"), float("nan"))
+        try:
+            if sp.N(d0, 30) == 0:
+                return nan
+            v = complex(sp.N(n0 / d0, 30))
+        except (TypeError, ValueError, ZeroDivisionError):
+            return nan
+        return v if np.isfinite(v) else nan
 
     def _subs_map(self) -> dict:
         return {
@@ -252,7 +356,27 @@ class TransferFunction:
         return e
 
     def numeric(self, f):
-        """Evaluate the TF at frequency array f (Hz) -> complex ndarray."""
+        """Evaluate the TF at frequency array f (Hz) -> complex ndarray.
+
+        Reads the minimal factored form whenever the exact route can
+        serve, and the assembled expression (numeric_direct) only when
+        it cannot: a symbol without a value, a degree over the rooting
+        cap, coefficients that refuse exact conversion. The factored
+        read is well conditioned everywhere; the direct one cancels
+        catastrophically once |H| is small against its own terms
+        (an LDO's numeric loop gain read up to 25 dB wrong
+        where |T| was 60 dB below 0 dB). The first call roots the
+        polynomials, which poles()/zeros() share and cache; later calls
+        are a numpy pass."""
+        out = self._numeric_factored(f)
+        return self.numeric_direct(f) if out is None else out
+
+    def numeric_direct(self, f):
+        """float64 evaluation of the assembled expression at f (Hz): no
+        rooting, so it is the cheap read for an inner loop over many
+        small candidate forms (simplify), and the raw arithmetic a test
+        can probe. Not safe on a big assembled rational where |H| is
+        small against its terms; numeric() is."""
         return numeric_eval(self.numeric_expr(), self.s, f)
 
     def _float_coeffs(self, poly: sp.Poly) -> list[complex]:
@@ -352,6 +476,11 @@ class TransferFunction:
         return np.asarray(out, dtype=complex)
 
     def numeric_min(self, f):
+        """The factored read under its first name; numeric() is the
+        same read now. Kept for the callers that asked for it by name."""
+        return self.numeric(f)
+
+    def _numeric_factored(self, f):
         """Evaluate from the minimal factored form, in log space --
         well conditioned everywhere, where float64 evaluation of the
         assembled expression cancels catastrophically once the
@@ -359,17 +488,23 @@ class TransferFunction:
         the folded-cascode loop gain read up to 25 dB and 179 deg
         wrong wherever |T| < 0 dB, and the ledger anchor absorbed
         the error into PM/GM). Reuses the cached exact roots, so
-        after poles()/zeros() this costs a numpy pass. Falls back to
-        numeric() when the exact route cannot serve."""
+        after poles()/zeros() this costs a numpy pass. Returns None
+        when the exact route cannot serve; the caller then reads the
+        assembled expression."""
         import mpmath as mp
 
-        zs, ps = self._minimal_pz
         ec = self._exact_coeffs
-        if not getattr(self, "_minimal_exact", False) or ec is None:
-            return self.numeric(f)
+        if ec is None:
+            return None
+        try:
+            zs, ps = self._minimal_pz
+        except Exception:                         # noqa: BLE001
+            return None
+        if not getattr(self, "_minimal_exact", False):
+            return None
         cn, cd = ec
         if cn[0] == 0 or cd[0] == 0:
-            return self.numeric(f)
+            return None
         k = cn[0] / cd[0]
         lk10 = float(mp.log(mp.mpf(abs(k.p)) / mp.mpf(k.q), 10))
         kang = 0.0 if k > 0 else 180.0
@@ -398,6 +533,77 @@ class TransferFunction:
     def zeros(self) -> np.ndarray:
         r = self._minimal_pz[0] / (2 * np.pi)
         return r[np.argsort(np.abs(r))]
+
+    def step_response(self, fmin: float | None = None):
+        """The response to a unit step as the sum of the natural modes,
+        each with its amplitude: y(t), the settling error, the settling
+        time and the mode that sets it; see analysis/stepresponse.py.
+        fmin (Hz) freezes the roots below it, for a response with no DC
+        value of its own. Returns a StepResponse."""
+        from ..analysis.stepresponse import step_response
+
+        cache = self.__dict__.setdefault("_step_responses", {})
+        if fmin not in cache:
+            cache[fmin] = step_response(self, fmin=fmin)
+        return cache[fmin]
+
+    def step(self, t, fmin: float | None = None) -> np.ndarray:
+        """y(t) for a unit step at t = 0, t in seconds."""
+        return self.step_response(fmin=fmin).y(t)
+
+    def settling_time(self, eps: float = 1e-3,
+                      fmin: float | None = None) -> float:
+        """The time after which the step response stays within eps of
+        its final value, relative to the step it makes."""
+        return self.step_response(fmin=fmin).settling_time(eps)
+
+    def drop(self, poles=(), zeros=()):
+        """The function without these poles and zeros, Hz or designer-form
+        lines such as "pole 1": a doublet dropped as a hand analysis drops
+        it, each side read as the product of its runs of coefficients. See
+        analysis/reduction.py. Returns a Reduction, whose .tf is the
+        function."""
+        from ..analysis.reduction import drop_roots
+
+        return drop_roots(self, poles=poles, zeros=zeros)
+
+    def leading(self, large=(), small=(), limit: bool = False):
+        """The leading part under a stated dominance: the symbols named
+        `large` large and those named `small` small. By default each
+        coefficient of each power of s keeps its leading terms, the
+        hand analyst's "g_m r_o >> 1"; limit=True takes the limit of
+        the whole function, which must be finite. See
+        analysis/dominance.py. Returns a TransferFunction."""
+        from ..analysis.dominance import leading_part
+
+        return leading_part(self, large=large, small=small, limit=limit)
+
+    def dominance(self, **kwargs):
+        """The dominance a hand analysis would state, found from the
+        values: which symbols may be taken large or small with the leading
+        part still within tolerance, and the limit of the whole function
+        under it. See analysis/dominance.py. Returns a Dominance."""
+        from ..analysis.dominance import find_dominance
+
+        return find_dominance(self, **kwargs)
+
+    def in_terms(self, defs: dict | None = None, **kw):
+        """The function in named quantities, H.in_terms(f1="Gm1/Cm1"): each
+        name replaces one symbol of its definition, a transconductance
+        first; a value (expression, symbol) says which. See
+        analysis/design.py. Returns a TransferFunction."""
+        from ..analysis.design import in_terms
+
+        return in_terms(self, {**(defs or {}), **kw})
+
+    def constrain(self, relations: dict, values: dict | None = None):
+        """Relations between symbols put in, such as {"Rc": "1/Gm2"} or
+        {"Gm3": "K*Gm2"} with K a new parameter: the form a design
+        equation is written in. See analysis/design.py. Returns a
+        TransferFunction."""
+        from ..analysis.design import constrain
+
+        return constrain(self, relations, values)
 
     def simplify(self, **kwargs):
         """Numeric-guided pruning within an error budget; see
@@ -603,6 +809,141 @@ def _det(M: sp.Matrix) -> sp.Expr:
         return M.det(method="berkowitz")
 
 
+def _direct_job(A: sp.Matrix, rhs: list, outputs: list[int],
+                system: MnaSystem, max_minors: int | None = None):
+    """The planned expansion by minors for A x = rhs (engine/polydet.py),
+    or None when the matrix does not fit it: entries that are not
+    polynomials, or a plan past the budget."""
+    from .polydet import CramerJob, PolyDetUnsupported
+
+    recip = tuple(system.symbols[n] for n in system.reciprocal
+                  if n in system.symbols)
+    try:
+        return CramerJob(A, rhs, outputs, recip, max_minors)
+    except PolyDetUnsupported:
+        return None
+
+
+def _job_exprs(job, progress=None) -> list[sp.Expr] | None:
+    """The job's answers, or None when the expansion outgrew the memory
+    a direct solve may add to this process (interp.direct_memory_budget:
+    2 GB, or what a cgroup limit leaves)."""
+    from .interp import direct_memory_budget
+    from .polydet import PolyDetMemory
+
+    job.mem_budget = direct_memory_budget()
+    try:
+        pairs, singular = job.solve(progress)
+    except PolyDetMemory:
+        return None
+    if singular:
+        raise MnaError("singular MNA matrix: floating node or short loop?")
+    return [n / d for n, d in pairs]
+
+
+def _cramer_direct(A: sp.Matrix, rhs: list, outputs: list[int],
+                   system: MnaSystem, progress=None) -> tuple[list, dict]:
+    """(exprs, record): x_k = N_k/D for each (rhs, output) pair over one
+    matrix, cancelled, and the expansion's record -- empty when the
+    fraction-field fallback served.
+
+    The solve runs over the polynomial ring QQ[s, symbols] (engine/
+    polydet.py): expansion by minors along the sparsest line, one GCD at
+    the end. The fraction-field determinant it replaces paid a
+    multivariate GCD per operation and did not finish a 3-node circuit
+    with 19 symbols in ten minutes; it stays as the fallback for
+    matrices the expansion declines (a plan past polydet.MAX_MINORS, or
+    entries that are not polynomials).
+
+    An expansion that outgrows its memory budget is an error, not a
+    fallback: the answer is then too large for this process whatever
+    computes it, and the field route would only take longer to fail."""
+    job = _direct_job(A, rhs, outputs, system)
+    if job is not None:
+        exprs = _job_exprs(job, progress)
+        if exprs is None:
+            raise MnaError(
+                f"the symbolic answer outgrew the memory a direct solve "
+                f"may use ({job.mem_budget / 2 ** 30:.2g} GB; "
+                f"CIN_DIRECT_MEMORY_GB sets it): keep fewer symbols "
+                f"symbolic")
+        return exprs, _job_record(job)
+    den = _det(A)
+    if den == 0:
+        raise MnaError("singular MNA matrix: floating node or short loop?")
+    out = []
+    for z, k in zip(rhs, outputs):
+        Ak = A.copy()
+        Ak[:, k] = z
+        out.append(sp.cancel(_det(Ak) / den))
+    return out, {}
+
+
+def _job_record(job) -> dict:
+    """What a finished expansion adds to the solve record: its sizes and
+    the seconds of each phase, the observations the direct-path time
+    model learns from (analysis/direct_cost.py)."""
+    return dict(job.stats, minors=job.n_minors, n_eff=job.n_eff,
+                products=job.n_products)
+
+
+def cheap_direct_job(system: MnaSystem, keep, rhs: list,
+                     outputs: list[int]):
+    """The auto selector for hybrid solves, the single source of truth
+    that analysis.estimate mirrors: the planned direct expansion when
+    its plan fits the budget, else None and the interpolation solver
+    runs.
+
+    The interpolation solver evaluates a dense grid of numeric
+    determinants, PROD (stamp count + 1) points over the kept symbols,
+    and pays for a worker pool; the expansion by minors pays per
+    distinct minor of the sparse matrix, whatever the number of
+    symbols. The plan is walked on the sparsity pattern with a budget
+    of HYBRID_PLAN_MINORS before any arithmetic, is shared by every
+    solve and estimate of the same circuit, and a pattern that passed
+    the budget is remembered, so asking costs little.
+
+    A forced probe backend (interp.PROBE_BACKEND, CIN_PROBE_BACKEND) is
+    a request for the interpolation solver and is honoured."""
+    from .interp import _probe_backend
+    from .polydet import HYBRID_PLAN_MINORS
+
+    if is_all(keep) or _probe_backend() != "auto":
+        return None
+    subs, kept_names = hybrid_split(system, keep)
+    if not kept_names:
+        return None                  # all-numeric: the s-sweep path
+    return _direct_job(system.A.xreplace(subs), rhs, outputs, system,
+                       max_minors=HYBRID_PLAN_MINORS)
+
+
+def _unknown_index(system: MnaSystem, output) -> int:
+    if isinstance(output, int):                 # raw unknown index: node OR
+        k = output                              # branch current (loop gain)
+        if not 0 <= k < system.A.rows:
+            raise MnaError(f"output index {k} out of range")
+        return k
+    if output not in system.node_index:
+        raise MnaError(f"output node {output!r} not found (or it is ground)")
+    return system.node_index[output]
+
+
+def _record_direct(method: str, t0: float, batch: int = 1, **extra) -> None:
+    """Timed and RECORDED, so the GUI's backend note can never attach a
+    stale solver time to a run the direct path served."""
+    import time as _time
+
+    try:
+        from .interp import _record_solve
+
+        _record_solve(backend="direct", backend_requested=method,
+                      fell_back=False, reduced=False, batch=batch,
+                      grid_K=0, L=0, n_dense_dets=0,
+                      wall_s=_time.perf_counter() - t0, **extra)
+    except Exception:                            # noqa: BLE001
+        pass                     # telemetry, never a reason to fail
+
+
 def hybrid_split(
     system: MnaSystem, keep: list[str]
 ) -> tuple[dict, list[str]]:
@@ -645,6 +986,19 @@ def hybrid_split(
     return subs, kept_names
 
 
+def _names_every_symbol(system: MnaSystem, keep) -> bool:
+    """True when a keep list leaves nothing to substitute: the solve it
+    asks for is the fully symbolic one, spelled by name. It then belongs
+    on the direct path like keep=ALL -- the interpolation grid doubles
+    with every kept symbol (5.2e5 points for the 19 symbols of a
+    three-transistor hand model) while the expansion by minors does not
+    care how many symbols the entries carry."""
+    if is_all(keep) or not system.symbols:
+        return False
+    subs, kept_names = hybrid_split(system, keep)
+    return bool(kept_names) and not subs
+
+
 def solve_tf_batch(
     tasks: list,
     keep=ALL,
@@ -675,6 +1029,18 @@ def solve_tf_batch(
         raise MnaError(f"unknown method {method!r}")
     if not is_all(keep):
         keep = [] if keep is None else list(keep)
+    if method == "auto" and _names_every_symbol(sys0, keep):
+        keep = ALL
+    import time as _time
+
+    ks = [_unknown_index(system, output) for system, output in tasks]
+    zs = [system.z for system, _ in tasks]
+
+    def results(exprs):
+        return [TransferFunction(expr=e, values=dict(system.values),
+                                 symbols=dict(system.symbols))
+                for e, (system, _) in zip(exprs, tasks)]
+
     if method != "direct" and not is_all(keep):
         _, kept_names = hybrid_split(sys0, keep)
         if not kept_names:
@@ -689,6 +1055,14 @@ def solve_tf_batch(
         grid = 1
         for n in kept_names:
             grid *= max(1, sys0.stamp_counts.get(n, 1)) + 1
+        if method == "auto":
+            _t0 = _time.perf_counter()
+            job = cheap_direct_job(sys0, keep, zs, ks)
+            exprs = None if job is None else _job_exprs(job, progress)
+            if exprs is not None:    # a small plan: the expansion wins
+                _record_direct(method, _t0, batch=len(tasks),
+                               **_job_record(job))
+                return results(exprs)
         if method == "interp" or grid > 4:
             from .interp import solve_tf_interp_batch
 
@@ -699,27 +1073,10 @@ def solve_tf_batch(
     if not is_all(keep):
         subs, _ = hybrid_split(sys0, keep)
         A = A.xreplace(subs)
-    den = _det(A)
-    if den == 0:
-        raise MnaError("singular MNA matrix: floating node or short loop?")
-    out = []
-    for system, output in tasks:
-        if isinstance(output, int):
-            k = output
-            if not 0 <= k < system.A.rows:
-                raise MnaError(f"output index {k} out of range")
-        elif output in system.node_index:
-            k = system.node_index[output]
-        else:
-            raise MnaError(
-                f"output node {output!r} not found (or it is ground)")
-        Ak = A.copy()
-        Ak[:, k] = system.z
-        num = _det(Ak)
-        out.append(TransferFunction(
-            expr=sp.cancel(num / den), values=dict(system.values),
-            symbols=dict(system.symbols)))
-    return out
+    _t0 = _time.perf_counter()
+    exprs, rec = _cramer_direct(A, zs, ks, sys0, progress)
+    _record_direct(method, _t0, batch=len(tasks), **rec)
+    return results(exprs)
 
 
 def solve_tf(
@@ -737,14 +1094,23 @@ def solve_tf(
     rest are replaced by exact Rationals of their numeric values. keep=None
     is an alias of [] (fully numeric).
 
-    method: 'auto' uses the multilinear-interpolation solver for hybrid
-    solves with kept symbols (docs/multilinear-solver-plan.md), the direct
-    determinant otherwise; 'interp' / 'direct' force a path.
+    method: 'auto' takes the direct expansion by minors (engine/polydet.py)
+    for a fully symbolic solve and for a hybrid one whose plan is small
+    (cheap_direct_job), and the multilinear-interpolation solver for the
+    other hybrid solves (docs/multilinear-solver-plan.md); 'interp' /
+    'direct' force a path.
+
+    progress(done, total) is called by either solver; an exception it
+    raises cancels the solve.
     """
     if method not in ("auto", "direct", "interp"):
         raise MnaError(f"unknown method {method!r}")
     if not is_all(keep):
         keep = [] if keep is None else list(keep)
+    import time as _time
+
+    if method == "auto" and _names_every_symbol(system, keep):
+        keep = ALL
     if method != "direct" and not is_all(keep):
         _, kept_names = hybrid_split(system, keep)
         if not kept_names:
@@ -756,55 +1122,42 @@ def solve_tf(
             from .interp import solve_tf_interp
 
             return solve_tf_interp(system, output, keep, progress=progress)
-        # every hybrid solve goes through the interpolation machinery.
-        # The tiny-grid direct shortcut is gone: its win was a few
-        # tenths of a second of fixed overhead, its loss a symbolic
-        # QQ[s] elimination whose cost explodes with s-degree --
-        # measured 37.5 s direct vs 9.9 s interp at grid 4, s-deg 18
-        # (field report: 45 s delivered on a ~3 s quote, filed 100%
-        # under 'preparing'). Interp is also everything direct is not:
-        # modelled, progress-reporting, cancellable, recorded.
+        # A hybrid solve goes to the interpolation machinery unless the
+        # expansion by minors is small (cheap_direct_job). The old
+        # tiny-grid shortcut to a fraction-field QQ(s) elimination is
+        # gone: its cost exploded with s-degree -- measured 37.5 s
+        # direct vs 9.9 s interp at grid 4, s-deg 18 (field report:
+        # 45 s delivered on a ~3 s quote). The expansion that replaced
+        # that elimination is planned before it runs, so only a plan
+        # known to be small leaves the solver that is modelled,
+        # progress-reporting and cancellable.
+        if method == "auto":
+            k = _unknown_index(system, output)
+            _t0 = _time.perf_counter()
+            job = cheap_direct_job(system, keep, [system.z], [k])
+            exprs = None if job is None else _job_exprs(job, progress)
+            if exprs is not None:
+                expr = exprs[0]
+                _record_direct(method, _t0, **_job_record(job))
+                return TransferFunction(expr=expr,
+                                        values=dict(system.values),
+                                        symbols=dict(system.symbols))
         from .interp import solve_tf_interp
 
         return solve_tf_interp(system, output, keep,
                                progress=progress)
 
-    if isinstance(output, int):                 # raw unknown index: node OR
-        k = output                              # branch current (loop gain)
-        if not 0 <= k < system.A.rows:
-            raise MnaError(f"output index {k} out of range")
-    elif output not in system.node_index:
-        raise MnaError(f"output node {output!r} not found (or it is ground)")
-    else:
-        k = system.node_index[output]
-
+    k = _unknown_index(system, output)
     A, z = system.A, system.z
     if not is_all(keep):
         subs, _ = hybrid_split(system, keep)
         A = A.xreplace(subs)
 
-    # the direct symbolic determinant (keep=ALL, or forced): timed and
-    # RECORDED, so the GUI's backend note can never again attach a
-    # stale solver time to a run this path dominated
-    import time as _time
-
+    # the direct symbolic path (keep=ALL, or forced)
     _t0 = _time.perf_counter()
-    den = _det(A)
-    if den == 0:
-        raise MnaError("singular MNA matrix: floating node or short loop?")
-    Ak = A.copy()
-    Ak[:, k] = z
-    num = _det(Ak)
-    expr = sp.cancel(num / den)
-    try:
-        from .interp import _record_solve
-
-        _record_solve(backend="direct", backend_requested=method,
-                      fell_back=False, reduced=False, batch=1,
-                      grid_K=0, L=0, n_dense_dets=0,
-                      wall_s=_time.perf_counter() - _t0)
-    except Exception:                            # noqa: BLE001
-        pass                     # telemetry, never a reason to fail
+    exprs, rec = _cramer_direct(A, [z], [k], system, progress)
+    expr = exprs[0]
+    _record_direct(method, _t0, **rec)
     return TransferFunction(
         expr=expr, values=dict(system.values), symbols=dict(system.symbols)
     )

@@ -37,6 +37,7 @@ def _run(point):
                           FIX / f"psf_{point}")
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("point", ["20u_1p", "1m_1u", "100m_1p", "100m_1u"])
 def test_loop_gain_matches_stb(point):
     """The Tian loop gain at the main-loop probe reproduces Spectre's stb
@@ -58,6 +59,7 @@ def test_loop_gain_matches_stb(point):
     assert dberr < 0.01 and pherr < 0.1
 
 
+@pytest.mark.slow
 def test_the_ledger_reads_the_margins_spectre_reports():
     """At 1 mA and 1 pF the ledger's PM and f_u land on the stb margins,
     and the dominant pole is the GATE node's, well below the unity

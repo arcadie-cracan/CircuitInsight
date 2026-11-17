@@ -95,8 +95,15 @@ def test_auto_bot_end_to_end_when_crossover_lowered(_system, monkeypatch):
 
 
 # ------------------------------------------------------------- estimator
-def test_estimate_mirrors_the_selector():
+def test_estimate_mirrors_the_selector(monkeypatch):
     an = Analyzer.from_cin(est._ladder_cin(20))
+    # a ladder's expansion by minors is small, so auto routes it to the
+    # direct path whatever the grid; the estimate says so
+    routed = est.estimate_solve(an, "Vin", "n20", ["R1", "R2"])
+    assert routed.path == "expand" and routed.backend == "direct"
+    # with that route closed the interpolation selector is mirrored
+    from circuitinsight.engine import polydet
+    monkeypatch.setattr(polydet, "HYBRID_PLAN_MINORS", 0)
     small = est.estimate_solve(an, "Vin", "n20", ["R1", "R2"])
     assert small.backend == "qq"
     # both sides at the SAME t_det and a pinned calibration: a measured

@@ -2,10 +2,35 @@
 from __future__ import annotations
 from ...keep import is_all
 import numpy as np
+from ...units import dc_text
 from ...units import eng  # noqa: E402,F401  (re-exported: view.eng)
 from .figures import _fig_b64, bode_figure, error_figure, expr_figure, fidelity
 from .format import _fmt_root
 from .simplify import _expr_lines, _result_qty, tf_latex
+
+
+def stability_lines(result) -> list[str]:
+    """The Lienard-Chipart conditions of a loop gain solved with symbols
+    kept, one line each, or the note saying why there are none."""
+    hz = getattr(result, "hurwitz", None)
+    if hz is not None:
+        head, *conds = hz.describe().split("\n")
+        return [f"stability: {head}"] + [f"  {c.strip()}" for c in conds]
+    note = getattr(result, "hurwitz_note", None)
+    return [f"stability: {note}"] if note else []
+
+
+def step_lines(result, eps: float = 1e-3) -> list[str]:
+    """The step response of a gain that has a DC value: the settling
+    time, and the mode that is the last to leave the error band with
+    its amplitude. A doublet's slow tail shows here and in no margin.
+    Nothing for a response with no DC value, an integrator or an
+    AC-coupled one."""
+    try:
+        d = result.tf.step_response().describe(eps, top=1)
+    except Exception:                             # noqa: BLE001
+        return []
+    return ["step    : " + d[0].replace("step response: ", "", 1)] + d[1:2]
 
 
 def summary_text(result) -> str:
@@ -37,9 +62,25 @@ def summary_text(result) -> str:
         "Y": ("Y0      ", "S", "dBS"),
         "T": ("T0      ", "", "dB"),
     }.get(q, ("DC gain ", "", "dB"))
-    lines.append(
-        f"{label}: {eng(abs(result.dc_gain), unit, sig=4)} "
-        f" ({result.dc_gain_db:.2f} {dbu})")
+    lines.append(f"{label}: " + dc_text(result.dc_gain, unit, dbu))
+    if q == "Z" and getattr(result, "tf", None) is not None:
+        # an impedance that rises reads as R in series with L
+        try:
+            from ...analysis.seriesrl import series_rl
+
+            rl = series_rl(result.tf, freqs=result.freqs, h=result.h)
+        except Exception:
+            rl = None
+        if rl is not None:
+            lines.append(f"R, L    : {rl.describe()}")
+    if q not in ("Z", "Y", "T") and getattr(result, "tf", None) is not None:
+        lines += step_lines(result)
+    ml = getattr(result, "margin_line", None)
+    if ml:
+        # the loop gain's margins with the closed-loop peak and the
+        # crossover against GBW beside them
+        lines.append(f"margins : {ml}")
+    lines += stability_lines(result)
     poles = list(result.poles_hz)
     zeros = list(result.zeros_hz)
     if poles:

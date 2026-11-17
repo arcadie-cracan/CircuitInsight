@@ -1,0 +1,556 @@
+{
+ "cin_version": "0.1",
+ "design": {
+  "name": "tb_cb_cas",
+  "source": {
+   "kind": "hand"
+  },
+  "note": "Hand-authored by make_decks.py to match tb_cb_cas.scs exactly: Fig. 3(a): the input pair cascoded by M7, Cc to the cascode node B."
+ },
+ "top": "tb_cb_cas",
+ "ground": [
+  "0"
+ ],
+ "definitions": {
+  "tb_cb_cas": {
+   "ports": [],
+   "instances": [
+    {
+     "name": "MNB",
+     "device_type": "mosfet",
+     "terminals": {
+      "d": "vbn",
+      "g": "vbn",
+      "s": "0",
+      "b": "0"
+     },
+     "params": {
+      "polarity": "n",
+      "m": "2"
+     },
+     "meta": {
+      "lib": "sky130_fd_pr",
+      "cell": "nfet_01v8",
+      "w": "40u",
+      "l": "1u",
+      "nf": "1"
+     }
+    },
+    {
+     "name": "MN2",
+     "device_type": "mosfet",
+     "terminals": {
+      "d": "tail",
+      "g": "vbn",
+      "s": "0",
+      "b": "0"
+     },
+     "params": {
+      "polarity": "n",
+      "m": "2"
+     },
+     "meta": {
+      "lib": "sky130_fd_pr",
+      "cell": "nfet_01v8",
+      "w": "40u",
+      "l": "1u",
+      "nf": "1"
+     }
+    },
+    {
+     "name": "MPLP",
+     "device_type": "mosfet",
+     "terminals": {
+      "d": "ap",
+      "g": "vcmfb",
+      "s": "vdd",
+      "b": "vdd"
+     },
+     "params": {
+      "polarity": "p",
+      "m": "2"
+     },
+     "meta": {
+      "lib": "sky130_fd_pr",
+      "cell": "pfet_01v8",
+      "w": "40u",
+      "l": "2u",
+      "nf": "1"
+     }
+    },
+    {
+     "name": "MPLN",
+     "device_type": "mosfet",
+     "terminals": {
+      "d": "an",
+      "g": "vcmfb",
+      "s": "vdd",
+      "b": "vdd"
+     },
+     "params": {
+      "polarity": "p",
+      "m": "2"
+     },
+     "meta": {
+      "lib": "sky130_fd_pr",
+      "cell": "pfet_01v8",
+      "w": "40u",
+      "l": "2u",
+      "nf": "1"
+     }
+    },
+    {
+     "name": "MP2P",
+     "device_type": "mosfet",
+     "terminals": {
+      "d": "outp",
+      "g": "ap",
+      "s": "vdd",
+      "b": "vdd"
+     },
+     "params": {
+      "polarity": "p",
+      "m": "4"
+     },
+     "meta": {
+      "lib": "sky130_fd_pr",
+      "cell": "pfet_01v8",
+      "w": "40u",
+      "l": "1u",
+      "nf": "1"
+     }
+    },
+    {
+     "name": "MN3P",
+     "device_type": "mosfet",
+     "terminals": {
+      "d": "outp",
+      "g": "vbn",
+      "s": "0",
+      "b": "0"
+     },
+     "params": {
+      "polarity": "n",
+      "m": "4"
+     },
+     "meta": {
+      "lib": "sky130_fd_pr",
+      "cell": "nfet_01v8",
+      "w": "40u",
+      "l": "1u",
+      "nf": "1"
+     }
+    },
+    {
+     "name": "MP2N",
+     "device_type": "mosfet",
+     "terminals": {
+      "d": "outn",
+      "g": "an",
+      "s": "vdd",
+      "b": "vdd"
+     },
+     "params": {
+      "polarity": "p",
+      "m": "4"
+     },
+     "meta": {
+      "lib": "sky130_fd_pr",
+      "cell": "pfet_01v8",
+      "w": "40u",
+      "l": "1u",
+      "nf": "1"
+     }
+    },
+    {
+     "name": "MN3N",
+     "device_type": "mosfet",
+     "terminals": {
+      "d": "outn",
+      "g": "vbn",
+      "s": "0",
+      "b": "0"
+     },
+     "params": {
+      "polarity": "n",
+      "m": "4"
+     },
+     "meta": {
+      "lib": "sky130_fd_pr",
+      "cell": "nfet_01v8",
+      "w": "40u",
+      "l": "1u",
+      "nf": "1"
+     }
+    },
+    {
+     "name": "MNT",
+     "device_type": "mosfet",
+     "terminals": {
+      "d": "ctail",
+      "g": "vbn",
+      "s": "0",
+      "b": "0"
+     },
+     "params": {
+      "polarity": "n",
+      "m": "1"
+     },
+     "meta": {
+      "lib": "sky130_fd_pr",
+      "cell": "nfet_01v8",
+      "w": "40u",
+      "l": "1u",
+      "nf": "1"
+     }
+    },
+    {
+     "name": "MNS",
+     "device_type": "mosfet",
+     "terminals": {
+      "d": "vcmfb",
+      "g": "vcms",
+      "s": "ctail",
+      "b": "0"
+     },
+     "params": {
+      "polarity": "n",
+      "m": "1"
+     },
+     "meta": {
+      "lib": "sky130_fd_pr",
+      "cell": "nfet_01v8",
+      "w": "40u",
+      "l": "2u",
+      "nf": "1"
+     }
+    },
+    {
+     "name": "MNR",
+     "device_type": "mosfet",
+     "terminals": {
+      "d": "dumm",
+      "g": "vcmref",
+      "s": "ctail",
+      "b": "0"
+     },
+     "params": {
+      "polarity": "n",
+      "m": "1"
+     },
+     "meta": {
+      "lib": "sky130_fd_pr",
+      "cell": "nfet_01v8",
+      "w": "40u",
+      "l": "2u",
+      "nf": "1"
+     }
+    },
+    {
+     "name": "MPA",
+     "device_type": "mosfet",
+     "terminals": {
+      "d": "vcmfb",
+      "g": "vcmfb",
+      "s": "vdd",
+      "b": "vdd"
+     },
+     "params": {
+      "polarity": "p",
+      "m": "1"
+     },
+     "meta": {
+      "lib": "sky130_fd_pr",
+      "cell": "pfet_01v8",
+      "w": "40u",
+      "l": "2u",
+      "nf": "1"
+     }
+    },
+    {
+     "name": "MPB",
+     "device_type": "mosfet",
+     "terminals": {
+      "d": "dumm",
+      "g": "dumm",
+      "s": "vdd",
+      "b": "vdd"
+     },
+     "params": {
+      "polarity": "p",
+      "m": "1"
+     },
+     "meta": {
+      "lib": "sky130_fd_pr",
+      "cell": "pfet_01v8",
+      "w": "40u",
+      "l": "2u",
+      "nf": "1"
+     }
+    },
+    {
+     "name": "MN1P",
+     "device_type": "mosfet",
+     "terminals": {
+      "d": "bp",
+      "g": "inp",
+      "s": "tail",
+      "b": "0"
+     },
+     "params": {
+      "polarity": "n",
+      "m": "1"
+     },
+     "meta": {
+      "lib": "sky130_fd_pr",
+      "cell": "nfet_01v8",
+      "w": "40u",
+      "l": "2u",
+      "nf": "1"
+     }
+    },
+    {
+     "name": "MN1N",
+     "device_type": "mosfet",
+     "terminals": {
+      "d": "bn",
+      "g": "inn",
+      "s": "tail",
+      "b": "0"
+     },
+     "params": {
+      "polarity": "n",
+      "m": "1"
+     },
+     "meta": {
+      "lib": "sky130_fd_pr",
+      "cell": "nfet_01v8",
+      "w": "40u",
+      "l": "2u",
+      "nf": "1"
+     }
+    },
+    {
+     "name": "M7P",
+     "device_type": "mosfet",
+     "terminals": {
+      "d": "ap",
+      "g": "vgg",
+      "s": "bp",
+      "b": "0"
+     },
+     "params": {
+      "polarity": "n",
+      "m": "1"
+     },
+     "meta": {
+      "lib": "sky130_fd_pr",
+      "cell": "nfet_01v8",
+      "w": "40u",
+      "l": "1u",
+      "nf": "1"
+     }
+    },
+    {
+     "name": "M7N",
+     "device_type": "mosfet",
+     "terminals": {
+      "d": "an",
+      "g": "vgg",
+      "s": "bn",
+      "b": "0"
+     },
+     "params": {
+      "polarity": "n",
+      "m": "1"
+     },
+     "meta": {
+      "lib": "sky130_fd_pr",
+      "cell": "nfet_01v8",
+      "w": "40u",
+      "l": "1u",
+      "nf": "1"
+     }
+    },
+    {
+     "name": "CCP",
+     "device_type": "capacitor",
+     "terminals": {
+      "p": "bp",
+      "n": "outp"
+     },
+     "params": {
+      "c": "3p"
+     }
+    },
+    {
+     "name": "CCN",
+     "device_type": "capacitor",
+     "terminals": {
+      "p": "bn",
+      "n": "outn"
+     },
+     "params": {
+      "c": "3p"
+     }
+    },
+    {
+     "name": "VGG",
+     "device_type": "vsource",
+     "terminals": {
+      "p": "vgg",
+      "n": "0"
+     }
+    },
+    {
+     "name": "IB",
+     "device_type": "isource",
+     "terminals": {
+      "p": "vdd",
+      "n": "vbn"
+     }
+    },
+    {
+     "name": "CLP",
+     "device_type": "capacitor",
+     "terminals": {
+      "p": "outp",
+      "n": "0"
+     },
+     "params": {
+      "c": "5p"
+     }
+    },
+    {
+     "name": "CLN",
+     "device_type": "capacitor",
+     "terminals": {
+      "p": "outn",
+      "n": "0"
+     },
+     "params": {
+      "c": "5p"
+     }
+    },
+    {
+     "name": "RCMA",
+     "device_type": "resistor",
+     "terminals": {
+      "p": "outp",
+      "n": "vcms"
+     },
+     "params": {
+      "r": "1Meg"
+     }
+    },
+    {
+     "name": "RCMB",
+     "device_type": "resistor",
+     "terminals": {
+      "p": "outn",
+      "n": "vcms"
+     },
+     "params": {
+      "r": "1Meg"
+     }
+    },
+    {
+     "name": "CCMA",
+     "device_type": "capacitor",
+     "terminals": {
+      "p": "outp",
+      "n": "vcms"
+     },
+     "params": {
+      "c": "200f"
+     }
+    },
+    {
+     "name": "CCMB",
+     "device_type": "capacitor",
+     "terminals": {
+      "p": "outn",
+      "n": "vcms"
+     },
+     "params": {
+      "c": "200f"
+     }
+    },
+    {
+     "name": "VSUP",
+     "device_type": "vsource",
+     "terminals": {
+      "p": "vdd",
+      "n": "0"
+     }
+    },
+    {
+     "name": "VCM",
+     "device_type": "vsource",
+     "terminals": {
+      "p": "vcm",
+      "n": "0"
+     }
+    },
+    {
+     "name": "VCMR",
+     "device_type": "vsource",
+     "terminals": {
+      "p": "vcmref",
+      "n": "0"
+     }
+    },
+    {
+     "name": "VIND",
+     "device_type": "vsource",
+     "terminals": {
+      "p": "vd",
+      "n": "0"
+     },
+     "params": {
+      "acm": "1"
+     }
+    },
+    {
+     "name": "EP",
+     "device_type": "vcvs",
+     "terminals": {
+      "p": "inp",
+      "n": "vcm",
+      "cp": "vd",
+      "cn": "0"
+     },
+     "params": {
+      "gain": "0.5"
+     }
+    },
+    {
+     "name": "EN",
+     "device_type": "vcvs",
+     "terminals": {
+      "p": "inn",
+      "n": "vcm",
+      "cp": "vd",
+      "cn": "0"
+     },
+     "params": {
+      "gain": "-0.5"
+     }
+    },
+    {
+     "name": "EOD",
+     "device_type": "vcvs",
+     "terminals": {
+      "p": "vod",
+      "n": "0",
+      "cp": "outp",
+      "cn": "outn"
+     },
+     "params": {
+      "gain": "1"
+     }
+    }
+   ]
+  }
+ }
+}

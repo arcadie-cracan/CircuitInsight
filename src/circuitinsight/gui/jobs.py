@@ -587,7 +587,9 @@ class JobRunnerMixin:
             # dense correction taught both the wrong thing. The lesson
             # lands in the SESSION -- the same residence that prices
             # the estimates, whichever process that is.
-            key = "bot" if bk == "bot" else (
+            # (the expansion by minors has its own model too: its wall
+            # clock says nothing about the interpolation solver)
+            key = "direct" if bk == "direct" else "bot" if bk == "bot" else (
                 "parallel" if tl.get("n_dense_dets", 0) else "serial")
             ev = self._phase_totals.get("evaluating", 0.0)
             rc = self._phase_totals.get("reconstructing", 0.0)

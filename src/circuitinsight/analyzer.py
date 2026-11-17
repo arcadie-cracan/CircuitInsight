@@ -7,6 +7,12 @@
     H = an.tf(inp="VIN", out="vout")           # fully symbolic
     H = an.tf(inp="VIN", out="vout", keep=["M1", "CL"])   # hybrid
     H.expr, H.dc_gain(), H.poles(), H.numeric([1e3, 1e6])
+    H.step_response().settling_time(1e-3)      # seconds, to 0.1 %
+    T = an.loop_gain("IPRB")                   # at a 0 V source in the loop
+    Ti = an.loop_gain("IP1", opened=["IPRB"])  # an inner loop, the outer one open
+    an.slew_report("vout", inp="VIN").describe()
+    H.leading(large=["gm_M1", "gm_M2"])        # the hand analyst's leading terms
+    an2 = an.what_if(scale={"caps:M5": 0})     # the same operating point, altered
 """
 from __future__ import annotations
 
@@ -36,6 +42,7 @@ class Analyzer:
                  cap_model: str = "lumped", bjt_model: str = "intrinsic",
                  mos_model: str = "separate"):
         self.flat = flat
+        self.op_data = op_data
         self.mos_model = mos_model
         #: device -> "lumped" | "dropped (...)" when mos_model bundles gmb
         self.lumped_gmb: dict[str, str] = {}
@@ -111,9 +118,113 @@ class Analyzer:
                 f"ĝm = gm+gmb bundle on {', '.join(sorted(bad))}; "
                 f"switch mos_model back to 'separate' for this input")
 
-    def system(self, inp: str) -> MnaSystem:
+    def system(self, inp: str, opened=None) -> MnaSystem:
         self._guard_lumped_input(inp)
-        return build_mna(self.primitives, self.flat.ground, inp, self._alias)
+        prims = self.primitives
+        if opened:
+            prims = self._open(opened, inp)
+        return build_mna(prims, self.flat.ground, inp, self._alias)
+
+    def _open(self, opened, inp: str | None) -> list:
+        """The primitives with the named 0 V sources opened for signals.
+
+        Each is a vsource in a wire, such as the CIN image of an
+        iprobe. Opening it leaves its p side loose and holds its n
+        side at signal ground, which is what cutting a feedback wire
+        at an amplifier's input does: signal flows from p to n in the
+        convention of a probe placed (output, input). A dict
+        {name: net} names the side to hold instead. The operating point
+        is not touched: this is the small-signal circuit only."""
+        from dataclasses import replace
+
+        if isinstance(opened, str):
+            opened = [opened]
+        hold = dict(opened) if isinstance(opened, dict) else {n: None for n in opened}
+        if inp in hold:
+            raise MnaError(f"{inp!r} is the input or the probe of this solve and cannot be opened")
+        gnd = self.flat.ground[0]
+        out, seen = [], set()
+        for p in self.primitives:
+            if p.kind == "vsrc" and p.inst in hold:
+                a, b = p.nodes
+                keep = hold[p.inst] or b
+                if keep not in (a, b):
+                    raise MnaError(f"opened: {keep!r} is not a terminal net of {p.inst!r} ({a!r}, {b!r})")
+                out.append(replace(p, nodes=(keep, gnd)))
+                seen.add(p.inst)
+            else:
+                out.append(p)
+        missing = sorted(set(hold) - seen)
+        if missing:
+            raise MnaError(f"opened: not a vsource in this circuit: {', '.join(missing)}")
+        return out
+
+    def what_if(self, scale: dict | None = None, values: dict | None = None) -> "Analyzer":
+        """A copy of this analyzer with some small-signal values
+        changed, on the same operating point: which capacitance makes
+        that pole, what a larger compensation capacitor would do.
+
+        scale: {selector: factor}; values: {selector: new value}. A
+        selector is a symbol name as the keep table shows it, such as
+        "CC1", "gm_M1" or "cgs_M5", or "caps:M5" for every capacitance
+        of one instance, lumped or matrix; the instance may be a
+        wildcard, "caps:M*". Nothing is re-simulated: a value that
+        would move the bias, a resistor in a DC path, changes only its
+        small-signal role here. The changes are listed in
+        `what_if_notes` of the copy."""
+        import copy
+        from dataclasses import replace
+        from fnmatch import fnmatchcase
+
+        from .engine.mna import sanitize, symbol_name
+
+        scale, values = dict(scale or {}), dict(values or {})
+        if not scale and not values:
+            raise ValueError("what_if() needs a scale or a value")
+        if set(scale) & set(values):
+            raise ValueError("a selector cannot be both scaled and set")
+        hit = dict.fromkeys(list(scale) + list(values), 0)
+
+        def selected(p):
+            name = symbol_name(p, self._alias)
+            for sel in hit:
+                if sel.startswith("caps:"):
+                    if p.kind in ("c", "cx") and p.param and fnmatchcase(p.inst, sel[5:]):
+                        return sel
+                elif sel == name or sanitize(sel) == name:
+                    return sel
+            return None
+
+        prims, notes = [], []
+        for p in self.primitives:
+            sel = selected(p)
+            if sel is None or p.value is None:
+                prims.append(p)
+                continue
+            new = float(values[sel]) if sel in values else p.value * float(scale[sel])
+            hit[sel] += 1
+            notes.append(f"{symbol_name(p, self._alias)}: {p.value:g} -> {new:g}")
+            prims.append(replace(p, value=new))
+        missing = sorted(k for k, n in hit.items() if not n)
+        if missing:
+            raise ValueError(f"what_if(): nothing with a value matches {', '.join(missing)}")
+        out = copy.copy(self)
+        out.primitives = prims
+        out._alias = dict(self._alias)
+        out._priced = None
+        out.what_if_notes = list(getattr(self, "what_if_notes", [])) + notes
+        return out
+
+    def slew_report(self, out: str, inp: str | None = None, balance: float = 0.8):
+        """The slew limits of the amplifier whose output net is `out`,
+        from the quiescent currents and the explicit capacitors: the
+        rate each compensated node allows, and a warning when the
+        output node is the slow one. A large-signal estimate, the only
+        one here; see analysis/slew.py. `inp` names the signal source,
+        so that the net it drives is not taken for a bias net."""
+        from .analysis.slew import slew_report as _slew
+
+        return _slew(self.flat, self.op_data, out, inp=inp, balance=balance)
 
     def frequency_response(self, inp: str, out: str, freqs) -> "np.ndarray":
         """Numeric v(out)/excitation(inp) over freqs (Hz) by solving the MNA
@@ -148,7 +259,7 @@ class Analyzer:
         return out_v
 
     def tf(self, inp: str, out: str, keep=ALL,
-           method: str = "auto", progress=None) -> TransferFunction:
+           method: str = "auto", progress=None, opened=None) -> TransferFunction:
         """Transfer function v(out)/excitation(inp).
 
         inp: name of a vsource (voltage gain) or isource (transimpedance).
@@ -169,13 +280,18 @@ class Analyzer:
 
         method: 'auto' (multilinear interpolation for hybrid solves),
         'interp', or 'direct'.
+
+        opened: names of 0 V sources to open for signals, each with its
+        n side held at signal ground, or {name: net to hold}. With the
+        probe in an amplifier's feedback wire this gives the open-loop
+        gain on the closed loop's own operating point.
         """
         priced = getattr(self, "_priced", None)
         key = (inp, out, norm_keep(keep))
         keep = norm_keep_list(keep)
-        if (priced is None or priced[0] != key
+        if (opened or priced is None or priced[0] != key
                 or method not in ("auto", "interp")):
-            return solve_tf(self.system(inp), out, keep, method=method,
+            return solve_tf(self.system(inp, opened), out, keep, method=method,
                             progress=progress)
         import time
 
@@ -194,7 +310,7 @@ class Analyzer:
         return tf
 
     def loop_gain(self, probe: str, keep=(), progress=None,
-                  note=None) -> TransferFunction:
+                  note=None, opened=None) -> TransferFunction:
         """Loop gain T(s) at a designated probe (Tian double-injection on the
         MNA system; see analysis/loopgain.py). `probe` is a 0-V vsource
         branch inside the loop -- the CIN image of a schematic iprobe.
@@ -204,11 +320,18 @@ class Analyzer:
         keep follows tf()'s convention -- [] (the default; None is its
         alias) numeric, [names] hybrid-symbolic, ALL fully symbolic -- so
         pole-splitting keep sets give symbolic phase-margin structure
-        directly on T."""
+        directly on T.
+
+        opened: names of other 0 V sources to open for signals, each
+        with its n side held at signal ground, or {name: net to hold}.
+        A nested-loop design sets an inner amplifier's margin with the
+        outer loop open; with the outer loop closed the same probe
+        reads another function, which can have right-half-plane poles
+        of its own."""
         from .analysis.loopgain import loop_gain as _loop_gain
 
         keep = norm_keep_list(keep)
-        return _loop_gain(self.system(probe), probe, keep,
+        return _loop_gain(self.system(probe, opened), probe, keep,
                           progress=progress, note=note)
 
     def gft(self, probe: str, inp: str, out: str, error_ref: str, keep=()):
@@ -368,6 +491,11 @@ class Analyzer:
         vals = dict(sysm.values)
         for n in dropped:
             vals[n] = 0.0
+        if is_all(keep) and dropped:
+            # every symbol but the ones the reduction removed: kept, a
+            # removed reactance would stay in the expression as a symbol
+            # worth zero, and every reader after this one would print it
+            keep = [n for n in sysm.symbols if n not in dropped]
         H = solve_tf(replace(sysm, values=vals), out, keep,
                      progress=progress)
         return H, red
@@ -620,14 +748,56 @@ class Analyzer:
 
     def plan_keep(self, inp: str, out: str, budget_s: float,
                   metric: str = "complex", fmin: float | None = None,
-                  fmax: float | None = None, max_keep: int = 16):
+                  fmax: float | None = None, max_keep: int = 16,
+                  max_terms: int | None = None):
         """Pick the largest band-ranked keep-set whose estimated symbolic
         solve fits `budget_s` seconds: rank symbols by band_sensitivities(),
         add them most-impactful-first while the time estimate stays within
-        budget. Returns a KeepPlan (.keep, .dropped, .estimate)."""
+        budget, and within `max_terms` of answer when given. Returns a
+        KeepPlan (.keep, .dropped, .estimate)."""
         from .analysis.estimate import plan_keep
 
-        return plan_keep(self, inp, out, budget_s, metric, fmin, fmax, max_keep)
+        return plan_keep(self, inp, out, budget_s, metric, fmin, fmax,
+                         max_keep, max_terms)
+
+    def time_constants(self, inp: str, out: str, *, budget: float = 0.05):
+        """The time and transfer constants of tf(inp, out) as formulas:
+        tau = C times the resistance the capacitor sees, the transfer
+        constants H^i and the second-order constants tau_j^i, each pruned
+        within `budget` and printed with parallel combinations written as
+        such. bandwidth_report() has the same quantities as exact numbers
+        and needs no symbolic solve; this one solves the function with
+        every element a symbol. See analysis/timeconstants.py."""
+        from .analysis.sensitivity import _reactive_symbols
+        from .analysis.timeconstants import time_constant_formulas
+
+        H = self.tf(inp, out, ALL)
+        return time_constant_formulas(H, sorted(_reactive_symbols(self)),
+                                      budget=budget)
+
+    def stage_model(self, inp: str, out=None, **kw):
+        """The stage-level model of tf(inp, out), found from the values:
+        the few nodes the band needs, with a transconductance, an output
+        resistance and a capacitance each, the network between them, and
+        what each of those is made of in device parameters. The model is
+        a circuit of its own, `model.analyzer`, so `model.tf()` and the
+        designer form give the formulas a hand analysis writes, in stage
+        symbols. inp may be a current source. With loop=True, inp is
+        the probe of loop_gain(), a 0 V source in a feedback wire: the
+        model keeps it, and model.loop_gain() is the loop gain in stage
+        symbols. cut=True cuts the wire there instead, which is the loop
+        gain only where nothing loads the cut. out may be a pair of
+        nodes, (p, n), or the node a differential probe sets: the circuit
+        is then read in its differential mode, as its half circuit.
+        A cascode's node is read as passing its current through, and the
+        loop through its output conductance is taken into the resistance
+        of the stage it drives; local=False leaves the network as
+        eliminated. Keywords: opened, fmax, tol_db, tol_deg, max_nodes,
+        fold, names, nodes, cut, loop, pairs, local. See
+        analysis/stagemodel.py."""
+        from .analysis.stagemodel import stage_model
+
+        return stage_model(self, inp, out, **kw)
 
     def bandwidth_report(self, inp: str | None = None, out: str | None = None):
         """Per-capacitor/inductor bandwidth attribution via time and transfer

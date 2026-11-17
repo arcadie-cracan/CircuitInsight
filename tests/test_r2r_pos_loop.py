@@ -82,21 +82,28 @@ def test_first_order_model_is_sub_unity():
     assert t0.real == pytest.approx(0.9999366, abs=1e-6)
 
 
-def test_symbolic_T0_over_unity_is_carried_by_gii(T_ii):
-    """Hybrid solve with the 12 conductance symbols kept: substituting the
+GII = ["gii_d_MN0", "gii_m_MN0", "gii_d_MP0", "gii_m_MP0"]
+
+
+@pytest.mark.parametrize("keep", [
+    pytest.param(GII, id="gii"),
+    pytest.param(["gm_MN0", "gmbs_MN0", "gds_MN0", "gm_MP0", "gmbs_MP0",
+                  "gds_MP0", "RSN", "RSP"] + GII,
+                 id="12-symbols", marks=pytest.mark.slow),
+])
+def test_symbolic_T0_over_unity_is_carried_by_gii(T_ii, keep):
+    """Hybrid solve with the conductance symbols kept: substituting the
     fixture values reproduces T(0); zeroing only the gii symbols drops it
     below unity -- the regeneration is carried entirely by the
-    impact-ionization terms."""
-    keep = ["gm_MN0", "gmbs_MN0", "gds_MN0", "gm_MP0", "gmbs_MP0", "gds_MP0",
-            "RSN", "RSP", "gii_d_MN0", "gii_m_MN0", "gii_d_MP0", "gii_m_MP0"]
+    impact-ionization terms. The gii symbols alone decide this; all 12
+    conductances make it a 4096-point grid."""
     T = _analyzer("r2r_ii.cin.json").loop_gain("VPRB", keep=keep)
     s = sp.Symbol("s")
     T0 = sp.cancel(sp.together(T.expr.subs(s, 0)))
     subs = {T.symbols[k]: sp.Rational(repr(T.values[k]))
             for k in T.symbols if k in T.values}
     assert float(T0.xreplace(subs)) == pytest.approx(1.0040840, abs=1e-6)
-    gii_zero = {T.symbols[k]: 0 for k in
-                ("gii_d_MN0", "gii_m_MN0", "gii_d_MP0", "gii_m_MP0")}
+    gii_zero = {T.symbols[k]: 0 for k in GII}
     t0_noii = float(T0.xreplace(gii_zero).xreplace(subs))
     assert t0_noii < 1.0
     assert t0_noii == pytest.approx(0.9999366, abs=1e-6)

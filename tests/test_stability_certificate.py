@@ -62,13 +62,26 @@ def test_t2_is_unstable_with_three_crossings():
 
 
 def test_t3_is_stable_by_the_nyquist_count_only():
-    """A pole at the origin and one in the right half-plane: the ledger
-    refuses (its shares anchor at DC), the Bode margins would read a
-    positive phase margin and call it unstable, and the closed loop
-    has no right-half-plane pole. The one open-loop RHP pole is matched
-    by one counter-clockwise encirclement, Z - P = -1."""
-    with pytest.raises(ValueError):
-        margin_ledger(_loop(T3))
+    """A pole at the origin and one in the right half-plane: the Bode
+    margins would read a positive phase margin and a negative gain
+    margin, and the closed loop has no right-half-plane pole. The one
+    open-loop RHP pole is matched by one counter-clockwise encirclement,
+    Z - P = -1.
+
+    The ledger used to refuse this loop, since its shares anchor at DC.
+    It now reads the integrator with its pole moved off the origin, says
+    so, and carries the certificate, which says the margins do not
+    decide."""
+    led = margin_ledger(_loop(T3))
+    assert led.anchor_note.startswith("an integrator: its pole is read at")
+    assert led.pm_deg == pytest.approx(18.7, abs=0.2)
+    assert led.gm_db == pytest.approx(-19.4, abs=0.2)
+    assert led.phase_residual_deg < 1e-6
+    moved = min(led.entries[1:], key=lambda e: e.f0_hz)
+    assert moved.kind == "pole" and moved.phase_deg == pytest.approx(-90.0, abs=1e-3)
+    assert led.stability["verdict"] == "stable"
+    assert led.stability["bode_applies"] is False
+    assert "do not decide" in led.stability["reason"]
     st = stability_certificate(_loop(T3))
     assert st["verdict"] == "stable"
     assert st["rhp_poles"] == 1 and st["origin_poles"] == 1

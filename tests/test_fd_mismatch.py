@@ -18,6 +18,7 @@ FIX = Path(__file__).resolve().parent / "fixtures" / "spectre" / "fd"
 DM, CM = "FDPRB.IPRB_DM", "FDPRB.IPRB_CM"
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("psf,probe,pm_ref,fu_ref", [
     ("psf_dmm", DM, 64.1189, 1.66716e6),
     ("psf_cmm", CM, 61.4784, 1.25118e6),

@@ -67,11 +67,31 @@ def test_factored_and_hp_reads_survive_float64_cancellation():
     # float64 on the raw expression is garbage here -- that is the
     # premise of the test; if numpy ever evaluates this exactly the
     # assertion below flags the fixture as no longer probative
-    got_f64 = np.asarray(tf.numeric(f))
+    got_f64 = np.asarray(tf.numeric_direct(f))
     assert np.max(np.abs(got_f64 - want) / np.abs(want)) > 0.9
-    for read in (tf.numeric_hp, tf.numeric_min):
+    # numeric() reads the factored form by itself: a caller no longer
+    # has to know to ask for numeric_min
+    for read in (tf.numeric_hp, tf.numeric_min, tf.numeric):
         got = np.asarray(read(f))
         assert np.max(np.abs(got / want - 1)) < 1e-6, read.__name__
+
+
+def test_numeric_falls_back_to_the_expression_when_roots_cannot_serve():
+    """A symbol without a value has no exact coefficients: numeric()
+    must raise the same MnaError the direct read raises, not fail in
+    the rooting. A valued symbolic form reads the same on both routes
+    where the direct one is sound."""
+    from circuitinsight.engine.mna import MnaError, TransferFunction
+
+    s, g, c = sp.symbols("s g c")
+    expr = g / (g + s * c)
+    bare = TransferFunction(expr=expr, values={"g": 1e-3}, symbols={"g": g, "c": c}, s=s)
+    with pytest.raises(MnaError):
+        bare.numeric([1e3])
+    tf = TransferFunction(expr=expr, values={"g": 1e-3, "c": 1e-9}, symbols={"g": g, "c": c}, s=s)
+    f = np.logspace(2, 8, 25)
+    assert tf.numeric(f) == pytest.approx(tf.numeric_direct(f), rel=1e-12)
+    assert tf.numeric_min(f) == pytest.approx(tf.numeric(f), rel=0, abs=0)
 
 
 def test_tf_pickle_sheds_derived_caches():

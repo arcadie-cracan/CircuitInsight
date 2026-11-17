@@ -522,6 +522,7 @@ def test_split_loop_gain_tian_rejects_probe_terminal_in_cut():
 
 
 # ---------------------------------------------- suggester on the cache
+@pytest.mark.slow
 def test_suggester_rerun_pays_zero_symbolic_dets(monkeypatch):
     """The wired candidate sweep: a re-run of suggest_multi_compensation
     with torn=(prims, ground, cut) and a shared cache must serve every
@@ -591,26 +592,27 @@ def test_session_owns_a_tearing_cache_for_the_suggester(monkeypatch):
     assert not dets, f"re-search performed {len(dets)} symbolic dets"
 
 
-def test_tearing_pays_on_the_741_with_spread_keeps_post_sf():
-    """The S-E closing measurement (2026-07-30). The 2026-07-28 verdict —
-    tearing loses on the 741 — predates the all-numeric s-sweep; with it,
-    single-level tearing through the AC-ground-enabled 1-node cut PAYS on
-    spread keeps (measured 18.4 s -> 5.7 s at 6 keeps, grid 64 -> 8+8),
-    and stays exact. NESTING does not pay at interactive keep counts: the
-    clamp adds a grid axis per cut, so a 3-keep side factors 8 -> 9 — and
-    at the keep counts where nesting would win, the sparse backend is
-    already the winner. The advisor knows all of this; this test pins its
-    verdicts and the exactness, not wall-clock."""
-    import sympy as sp
-
+def _741_torn():
     from circuitinsight.analysis.acground import scan_ac_grounds
-    from circuitinsight.engine.mna import build_mna, solve_tf
 
     an = _fixture("ua741", "ua741.cin.json", "psf")
     prims, gnd = an.primitives, an.flat.ground
     rep = scan_ac_grounds(prims, gnd, "Vin", "22", alias=an._alias,
                           budget_db=0.1)
-    g = tearing.ac_ground(prims, gnd, rep.recommended)
+    return an, tearing.ac_ground(prims, gnd, rep.recommended), gnd
+
+
+def test_tearing_pays_on_the_741_with_spread_keeps_post_sf():
+    """The S-E closing measurement (2026-07-30). The 2026-07-28 verdict —
+    tearing loses on the 741 — predates the all-numeric s-sweep; with it,
+    single-level tearing through the AC-ground-enabled 1-node cut PAYS on
+    spread keeps (measured 18.4 s -> 5.7 s at 6 keeps, grid 64 -> 8+8).
+    NESTING does not pay at interactive keep counts: the clamp adds a grid
+    axis per cut, so a 3-keep side factors 8 -> 9 — and at the keep counts
+    where nesting would win, the sparse backend is already the winner. The
+    advisor knows all of this; this test pins its verdicts, not wall-clock.
+    The next test pins the exactness."""
+    an, g, gnd = _741_torn()
     keep = ["gm_Q1", "gm_Q3", "cpi_Q1", "gm_Q16", "gm_Q17", "cpi_Q16"]
 
     # advise_split, not rank_cuts directly: it resolves the SOURCE
@@ -623,18 +625,28 @@ def test_tearing_pays_on_the_741_with_spread_keeps_post_sf():
     assert best["cut"] == ("8",) and best["pays"]
     assert best["grid_mono"] == 64 and best["grid_split"] == 16
 
-    h_mono = solve_tf(build_mna(g, gnd, "Vin", an._alias), "22", keep)
-    h_split = tearing.split_tf(g, gnd, "Vin", "22", best["cut"], keep=keep)
-    n1, d1 = h_mono.num_den
-    n2, d2 = h_split.num_den
-    assert sp.expand(n1.as_expr() * d2.as_expr()
-                     - d1.as_expr() * n2.as_expr()) == 0
-
     # nesting: the big side has cuts, none pays at this keep count
     _, B = tearing.partition(g, gnd, best["cut"], "1")
     nested = tearing.rank_cuts(B, gnd, best["cut"][0], "22",
                                keep=["gm_Q16", "gm_Q17", "cpi_Q16"])
     assert nested and not any(r["pays"] for r in nested)
+
+
+@pytest.mark.slow
+def test_tearing_the_741_is_exact_at_six_spread_keeps():
+    """The factored result of the S-E closing measurement equals the direct
+    determinant. (Smaller circuits pin split_tf's exactness in the quick
+    run, above.)"""
+    from circuitinsight.engine.mna import build_mna, solve_tf
+
+    an, g, gnd = _741_torn()
+    keep = ["gm_Q1", "gm_Q3", "cpi_Q1", "gm_Q16", "gm_Q17", "cpi_Q16"]
+    h_mono = solve_tf(build_mna(g, gnd, "Vin", an._alias), "22", keep)
+    h_split = tearing.split_tf(g, gnd, "Vin", "22", ("8",), keep=keep)
+    n1, d1 = h_mono.num_den
+    n2, d2 = h_split.num_den
+    # exact Poly arithmetic: sp.expand of this cross-product took 230 s
+    assert (n1 * d2 - d1 * n2).is_zero
 
 
 def test_find_cuts_rejects_instance_names_loudly():

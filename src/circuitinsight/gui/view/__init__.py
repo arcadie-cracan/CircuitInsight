@@ -70,6 +70,7 @@ from .report import (  # noqa: F401
     markdown_report,
     report_section,
     session_report,
+    stability_lines,
     summary_text,
     traces_csv,
 )

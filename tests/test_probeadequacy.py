@@ -135,6 +135,7 @@ def test_gft_check_miller_clean(miller):
     assert "common break" in r.verdict()
 
 
+@pytest.mark.slow
 def test_gft_check_fd_flags_hinf_peaking():
     """The fd DM designation is exact (residual 0.0) but its Hinf peaks
     near the loop crossover -- the detector must say so on the default

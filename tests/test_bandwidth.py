@@ -80,3 +80,22 @@ def test_two_stage_miller_dominates():
     assert next(r for r in rep.rows if r.name == "CL").share < 0.05
     assert 0.9 < rep.validity < 1.1
     assert len(rep.rows) > 25                                # all device caps
+
+
+def test_a_network_without_a_dc_solution_is_refused_with_the_reason():
+    """Two capacitors and a transconductance, no resistor: the node between
+    them floats at DC. The report used to say "singular network at DC"."""
+    import pytest
+
+    from circuitinsight.engine.mna import MnaError
+
+    cin = {"cin_version": "0.1", "top": "main", "ground": ["0"],
+           "definitions": {"main": {"ports": [], "instances": [
+               {"name": "I1", "device_type": "isource", "terminals": {"p": "0", "n": "a"}},
+               {"name": "Cp", "device_type": "capacitor", "terminals": {"p": "a", "n": "b"}, "params": {"c": "100f"}},
+               {"name": "CL", "device_type": "capacitor", "terminals": {"p": "b", "n": "0"}, "params": {"c": "1p"}},
+               {"name": "Gm", "device_type": "vccs", "terminals": {"p": "0", "n": "b", "cp": "a", "cn": "b"},
+                "params": {"gm": "1m"}}]}}}
+    an = Analyzer.from_cin(cin)
+    with pytest.raises(MnaError, match="no DC solution .2 natural frequencies at s = 0.*use tf.. or impedance"):
+        an.bandwidth_report()

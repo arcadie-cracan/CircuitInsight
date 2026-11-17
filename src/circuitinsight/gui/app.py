@@ -27,6 +27,7 @@ from matplotlib.backends.backend_qtagg import (
 from matplotlib.figure import Figure
 
 from ..session import SessionController
+from ..units import db_str
 from . import devtree, exprweb, summaryweb, theme, view
 from .benches import (CompensateBenchMixin, GFTBenchMixin,
                       MarginsBenchMixin, ModesBenchMixin,
@@ -1354,6 +1355,13 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             if dev:
                 menu.addAction(f"LaTeX alias for device {dev}…",
                                lambda dev=dev: self._edit_device_alias(dev))
+            a_b = menu.addAction(
+                f"Stability boundary along {name} (÷10 to ×10)",
+                lambda name=name: self.stability_boundary(name))
+            ok, why = self._boundary_gate(name)
+            a_b.setEnabled(ok)
+            if why:
+                a_b.setToolTip(why)
             menu.addSeparator()
         menu.addAction("Rank symbols", self._rank_async)
         menu.addAction("Suggest keep set ≤ time budget…",
@@ -1368,6 +1376,73 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             a.toggled.connect(
                 lambda on, col=col: self._keep_show_column(col, on))
         menu.exec(self.keep_tbl.viewport().mapToGlobal(pos))
+
+    def _boundary_gate(self, name: str):
+        """Whether the stability boundary can run along `name`, and if
+        not, why: it needs the loop gain on screen, solved with `name`
+        kept."""
+        r = self.result
+        if r is None or getattr(r, "qty", None) != "T" or \
+                getattr(r, "tf", None) is None:
+            return False, "solve a loop gain first"
+        from ..session import _tf_symbol
+
+        if _tf_symbol(r.tf, name) is None:
+            return False, (f"{name} is not kept in the loop gain on "
+                           f"screen; tick it and solve again")
+        return True, ""
+
+    def stability_boundary(self, name: str):
+        """Right-click on a kept symbol: where the closed loop changes
+        verdict as it moves over a decade each way. Seconds of root
+        finding per grid point, so it runs as a job."""
+        ok, why = self._boundary_gate(name)
+        if not ok or self.controller is None:
+            self.statusBar().showMessage(why or "no design open")
+            return
+        r = self.result
+
+        def fn(_cb):
+            return self._boundary_job(r, name)
+
+        self._launch(fn, f"stability boundary along {name}…", est_s=None,
+                     on_done=self._on_boundary)
+
+    def _boundary_job(self, r, name: str) -> dict:
+        from ..session import _tf_symbol
+
+        value = float(r.tf.values[_tf_symbol(r.tf, name)])
+        return {"name": name, "value": value,
+                "out": self.controller.stability_boundary(r, name)}
+
+    def stability_boundary_sync(self, name: str):
+        """Blocking, for tests and scripting."""
+        out = self._boundary_job(self.result, name)
+        self._on_boundary(out)
+        return out
+
+    def _on_boundary(self, res):
+        self._tick.stop()
+        self._t0 = None
+        self.progress.hide()
+        self.cancel_btn.hide()
+        self._job_finished()
+        b, name = res["out"], res["name"]
+        self.log(f"{b.describe()}\n  ({name} is "
+                 f"{view.eng(res['value'])} at the operating point)")
+        if b.crossings:
+            import math
+
+            c = min(b.crossings,
+                    key=lambda c: abs(math.log(c["value"] / res["value"])))
+            msg = (f"{name}: the nearest stability boundary is at "
+                   f"{view.eng(c['value'])}, "
+                   f"{c['value'] / res['value']:.3g}× the operating point")
+        else:
+            msg = (f"{name}: no stability boundary within a decade "
+                   f"each way")
+        self.statusBar().showMessage(msg)
+        self.tabs.setCurrentWidget(self.logview)
 
     def _device_of_symbol(self, name: str):
         """The device a symbol belongs to (gm_I0_MN1 -> I0.MN1; a
@@ -1544,7 +1619,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             self._show(r, push_history=False)
             self.statusBar().showMessage(
                 f"first light: {inp} → {out} numeric, "
-                f"{r.dc_gain_db:.2f} dB — tick symbols and Solve to refine")
+                f"{db_str(r.dc_gain_db)} — tick symbols and Solve to refine")
         else:
             self.statusBar().showMessage(
                 f"{mode}: pick a target and Solve — the plot fills with "
@@ -1644,7 +1719,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         except Exception:
             nkeep = "?"
         extra = (f"  PM {r.pm_deg:.1f}°" if r.pm_deg is not None
-                 else f"  {r.dc_gain_db:.1f} dB")
+                 else f"  {db_str(r.dc_gain_db, 1)}")
         red = ("  [reduced]"
                if getattr(r, "circuit_state", "") == "reduced" else "")
         return f"{r.inp} → {r.out}  [keep {nkeep}]{extra}{red}"
@@ -2706,7 +2781,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                 self._show(r, push_history=False)
                 self.statusBar().showMessage(
                     f"first light: {inp} → {out} numeric, "
-                    f"{r.dc_gain_db:.2f} dB — matches and keep plan on "
+                    f"{db_str(r.dc_gain_db)} — matches and keep plan on "
                     f"the way …")
             else:
                 self.statusBar().showMessage(
@@ -3823,7 +3898,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         change is the fact that makes full-order vs lowest-order click, so
         it is said on every budgeted solve, not buried in a tab."""
         base = (f"{result.inp} → {result.out}:  "
-                f"{result.dc_gain_db:.2f} dB, {result.n_terms} terms")
+                f"{db_str(result.dc_gain_db)}, {result.n_terms} terms")
         if result.simplified:
             n_poles = len(result.poles_hz)
             pole_s = "pole" if n_poles == 1 else "poles"

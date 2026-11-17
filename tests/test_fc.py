@@ -156,6 +156,7 @@ def test_match_conflicts_reports_significant_parameters_only(fc):
         fc.set_matches()
 
 
+@pytest.mark.slow
 def test_match_value_policies(fc):
     """Three ways to give a match group its shared values, measured here
     on the circuit that motivated them. Weighted — each member's values
@@ -200,6 +201,7 @@ def test_match_value_policies(fc):
         fc.set_matches()
 
 
+@pytest.mark.slow
 def test_story_keep_names_the_letters_of_the_lowest_order_form(fc):
     """Form-aware Suggest: a lowest-order model is A0 and a dominant pole,
     so the right keeps are the symbols that will appear in those two

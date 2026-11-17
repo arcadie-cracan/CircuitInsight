@@ -202,6 +202,7 @@ def miller_reduced():
                               fmin=1e3, fmax=1e7)
 
 
+@pytest.mark.slow
 def test_reduced_solve_shows_symbolic_eq4_and_signs(miller_reduced):
     """The reduced 2nd-order solve is compact, so the Expression tab shows H(s)
     with SYMBOLIC coefficients -- the paper's eq. (4),

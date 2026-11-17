@@ -46,6 +46,7 @@ def loop(request):
     return request.param, T, stb
 
 
+@pytest.mark.slow
 def test_stb_margins_pinned(loop):
     case, _, stb = loop
     assert stb.phase_margin_deg == pytest.approx(CASES[case][3], abs=1e-3)
@@ -86,6 +87,7 @@ def test_engine_margin_matches_spectre(loop):
     assert 10 ** lfu == pytest.approx(stb.phase_margin_freq_hz, rel=2e-3)
 
 
+@pytest.mark.slow
 def test_dm_cm_probes_share_one_op():
     """One netlist, one OP: the DM and CM measurements come from the
     same fixture files, so the probe pair is OP-invariant by
@@ -99,6 +101,7 @@ def test_dm_cm_probes_share_one_op():
     assert dm_db != pytest.approx(cm_db, abs=0.5)
 
 
+@pytest.mark.slow
 def test_cmfb_and_cm_probe_agree_on_the_loop():
     """The vcmfb-wire cut and the output-pair CM cut are two breaks of
     the same CM loop: crossover frequencies within 2%, PM within 1 deg

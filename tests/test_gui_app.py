@@ -95,6 +95,7 @@ def test_progress_bar_is_time_driven_with_live_estimate(qapp, tmp_path):
         win.close()
 
 
+@pytest.mark.slow
 def test_rank_keeps_the_ticks_and_a_running_solve_keeps_its_estimate(
         qapp, tmp_path):
     """Field report: mid-solve the keep ticks vanished and a 772 s solve
@@ -2153,6 +2154,7 @@ def test_symbol_variant_resolves_switch_state():
     assert _symbol_variant("mosfet", {"polarity": "n"}) == "n"
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(not _have_symlib(),
                     reason="no symbol library (CIN_SYMLIB unset, symbols "
                            "submodule not checked out)")
@@ -2526,6 +2528,7 @@ def test_solve_button_flags_a_result_from_a_previous_state(qapp, tmp_path):
     win.close()
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(not _have_symlib(),
                     reason="no symbol library (CIN_SYMLIB unset, symbols "
                            "submodule not checked out)")
@@ -3009,6 +3012,7 @@ def test_impedance_target_label_and_solve_on_demand(qapp):
         win.close()
 
 
+@pytest.mark.slow
 @pytest.mark.skipif(not _have_symlib(),
                     reason="no symbol library (CIN_SYMLIB unset, symbols "
                            "submodule not checked out)")
@@ -3442,6 +3446,7 @@ def test_an_advisory_phase_does_not_quote_the_solve_estimate(qapp):
         w.close()
 
 
+@pytest.mark.slow
 def test_order_cap_spin_reaches_the_textbook_two_pole_form(qapp, tmp_path):
     """The order cap is a field of the tolerance contract that every
     strategy carries; until it had a spin, every GUI reduction ran at an

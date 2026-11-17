@@ -50,7 +50,16 @@ def _annotate_margins(ax1, ax2, result):
                 break
         else:
             y = y1 - 0.1 * (y1 - y0)
-        ax2.annotate(f"PM {pm:.1f}° @ {eng(result.pm_freq_hz, 'Hz')}",
+        label = f"PM {pm:.1f}° @ {eng(result.pm_freq_hz, 'Hz')}"
+        # the margin alone hides peaking: the closed-loop peak rides
+        # on the same label (a 60 deg design can peak 23 dB)
+        peak = getattr(result, "peak_db", None)
+        if peak is not None and \
+                getattr(result, "stability_verdict", None) != "unstable":
+            label += f", closed-loop peak {peak:+.1f} dB"
+        elif getattr(result, "stability_verdict", None) == "unstable":
+            label += ", closed loop UNSTABLE"
+        ax2.annotate(label,
                      xy=(result.pm_freq_hz, y),
                      xytext=(4, 4), textcoords="offset points",
                      fontsize=7, color="#009E73")

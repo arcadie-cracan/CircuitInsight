@@ -86,6 +86,23 @@ class Result:
     pm_freq_hz: float | None = None
     gm_db: float | None = None
     gm_freq_hz: float | None = None
+    # beside the margins (analysis/loophealth.py): the closed-loop peak
+    # |T/(T-1)| in dB and where it sits, how many times |T| crosses 0 dB,
+    # GBW = |T0| x the dominant pole and the crossover's shift from it
+    # (f_u/GBW - 1), and the certificate's closed-loop verdict
+    peak_db: float | None = None
+    peak_freq_hz: float | None = None
+    unity_crossings: int | None = None
+    gbw_hz: float | None = None
+    crossover_shift: float | None = None
+    stability_verdict: str | None = None
+    margin_line: str | None = None
+    # the Lienard-Chipart conditions on the kept symbols
+    # (analysis/hurwitz.py), for a loop gain solved with symbols kept
+    # and of order HURWITZ_AUTO_ORDER or less; hurwitz_note says why
+    # they are absent when symbols were kept but none were computed
+    hurwitz: object = None
+    hurwitz_note: str | None = None
     # simplify/reduce band (for plot shading); None for plain solves
     band_fmin: float | None = None
     band_fmax: float | None = None
@@ -134,12 +151,51 @@ def _n_terms(tf) -> int:
 def _numeric_dc(tf) -> complex:
     """True dc gain: the TF at s=0 with every kept symbol at its OP value
     (frequency-independent, so unaffected by where the dominant pole sits)."""
-    e = tf.dc_gain()
-    subs = {tf.symbols[n]: sp.Float(v) for n, v in tf.values.items()
-            if n in tf.symbols}
-    if subs:
-        e = e.xreplace(subs)
-    return complex(e)
+    return tf.dc_value()
+
+
+#: a loop gain with kept symbols gets its Lienard-Chipart conditions
+#: automatically up to this order; past it the symbolic Hurwitz
+#: determinants cost more than a solve should spend unasked
+HURWITZ_AUTO_ORDER = 6
+
+
+def _kept_symbols(tf) -> list[str]:
+    """The symbol names still symbolic in `tf`, in its own order. These
+    are sanitized names: a keep entry 'I0.Cc' is 'I0_Cc' here."""
+    free = tf.expr.free_symbols
+    return [n for n, sym in tf.symbols.items() if sym in free]
+
+
+def _tf_symbol(tf, name: str) -> str | None:
+    """`name` as `tf` spells it: a keep-table entry ('I0.Cc') or a
+    symbol name ('I0_Cc'), or None when it is not kept in `tf`."""
+    from .engine.mna import sanitize
+
+    kept = _kept_symbols(tf)
+    for cand in (name, sanitize(name)):
+        if cand in kept:
+            return cand
+    return None
+
+
+def _hurwitz_for(tf):
+    """(report, note) for a solved loop gain: the Lienard-Chipart
+    conditions when symbols are kept and the order allows, else None
+    and, when symbols were kept, the reason there are none."""
+    if not _kept_symbols(tf):
+        return None, None
+    order = len(tf.poles())
+    if order > HURWITZ_AUTO_ORDER:
+        return None, (f"stability conditions not computed: order {order} "
+                      f"is past {HURWITZ_AUTO_ORDER}; keep fewer reactances, "
+                      f"or find the boundary along one symbol")
+    from .analysis.hurwitz import hurwitz_conditions
+
+    try:
+        return hurwitz_conditions(tf), None
+    except Exception as exc:                          # noqa: BLE001
+        return None, f"stability conditions not computed: {exc}"
 
 
 def _significance_floors(by_inst: dict) -> dict:
@@ -908,9 +964,20 @@ class SessionController:
             f"symbols, solve numeric (no ticks), or pass "
             f"max_seconds=None to insist.")
 
+    #: the most symbols a suggested keep set holds: the what-if bench
+    #: hangs a slider on each kept symbol and takes twelve at most
+    #: (gui/view/figures.whatif_fn). Time used to hold the suggestion
+    #: below that; the expansion by minors does not.
+    SUGGEST_MAX_KEEP = 12
+
     def suggest_keep(self, inp: str, out: str, budget_s: float):
-        """Largest band-ranked keep-set whose solve fits `budget_s` (KeepPlan)."""
-        return self._analyzer_ready().plan_keep(inp, out, budget_s)
+        """Largest band-ranked keep-set whose solve fits `budget_s` and
+        whose answer the template and the what-if sliders can still
+        take: at most SUGGEST_MAX_KEEP symbols and TEMPLATE_MAX_TERMS
+        terms (KeepPlan)."""
+        return self._analyzer_ready().plan_keep(
+            inp, out, budget_s, max_keep=self.SUGGEST_MAX_KEEP,
+            max_terms=self.TEMPLATE_MAX_TERMS)
 
     # ------------------------------------------------------------------ solve
     def _input_net(self, inp: str) -> str | None:
@@ -1101,6 +1168,15 @@ class SessionController:
         from .analysis import estimate as _e
         from .engine import interp
         ls = interp.LAST_SOLVE or {}
+        if key == "direct":
+            # the expansion by minors timed its own phases: each
+            # constant of its model learns from its own measurement,
+            # not from the wall clock against the estimate
+            if not ls.get("observed"):    # Analyzer.tf may have learned it
+                ls["observed"] = True
+                from .analysis import direct_cost
+                direct_cost.observe_direct(self.last_solve())
+            return
         if not ls.get("observed"):        # Analyzer.tf may have learned it
             ls["observed"] = True
             # the pool startup is a per-process cost with its own term
@@ -1721,9 +1797,17 @@ class SessionController:
             return None
         from .analysis.sensitivity import loop_margins
 
+        from .analysis.loophealth import loop_readout
+
         pm, f1, gm, f2 = loop_margins(fr, h)
+        # a curve alone: the peak and the crossing count, no certificate
+        ro = loop_readout(fr, h, margins=(pm, f1, gm, f2))
         margins = types.SimpleNamespace(pm_deg=pm, pm_freq_hz=f1,
-                                        gm_db=gm, gm_freq_hz=f2)
+                                        gm_db=gm, gm_freq_hz=f2,
+                                        peak_db=ro.peak_db,
+                                        peak_freq_hz=ro.f_peak_hz,
+                                        unity_crossings=ro.unity_crossings,
+                                        warnings=ro.warnings)
         return fr, h, label, margins
 
     def _stb_reference(self, points_freqs):
@@ -1753,6 +1837,26 @@ class SessionController:
             except Exception:
                 pass
         return None, None, None, None
+
+    def stability_boundary(self, result, symbol: str, *, span: float = 10.0,
+                           n_grid: int = 41):
+        """Where the closed loop of a solved loop-gain `result` changes
+        verdict as the kept `symbol` moves from its value / span to its
+        value x span (analysis/hurwitz.stability_boundary)."""
+        from .analysis.hurwitz import stability_boundary
+
+        T = getattr(result, "tf", None)
+        if T is None or getattr(result, "qty", None) != "T":
+            raise ValueError("the boundary needs a solved loop gain")
+        name = _tf_symbol(T, symbol)
+        if name is None:
+            raise ValueError(f"{symbol} is not kept in this solve; tick it "
+                             f"and solve the loop gain again")
+        v = abs(float(T.values[name]))
+        if not v:
+            raise ValueError(f"{symbol} is zero at the operating point")
+        return stability_boundary(T, name, v / span, v * span,
+                                  n_grid=n_grid)
 
     def loop_gain(self, probe: str, keep=(), *, reference: bool = True,
                   fmin: float = 1.0, fmax: float = 1e10,
@@ -1817,9 +1921,23 @@ class SessionController:
             T = T.simplify(mag_tol_db=cmag, phase_tol_deg=cph,
                            fmin=lo, fmax=hi)
         else:
-            T = self._analyzer_ready().loop_gain(probe, keep=keep,
-                                                 progress=progress,
-                                                 note=note)
+            an = self._analyzer_ready()
+            if not is_all(keep) and not norm_keep_list(keep):
+                # the numeric T is the margin ledger's T0: share it
+                # through the tearing cache, so the stability
+                # certificate cached on it is rooted once for both
+                from .analysis.tearing import _fingerprint
+
+                tkey = ("suggest_T0",
+                        _fingerprint(an.primitives, an.flat.ground), probe)
+                T = self._tear_cache.get(tkey)
+                if T is None:
+                    T = an.loop_gain(probe, keep=keep, progress=progress,
+                                     note=note)
+                    self._tear_cache[tkey] = T
+            else:
+                T = an.loop_gain(probe, keep=keep, progress=progress,
+                                 note=note)
             if form == "simplified":
                 H0 = T
                 n_terms_full = _n_terms(H0)
@@ -1846,15 +1964,14 @@ class SessionController:
         fd = np.logspace(math.log10(fmin), math.log10(fmax), 4001)
         from .analysis.sensitivity import loop_margins
 
-        pm, fpm, gm, fgm = loop_margins(fd, np.asarray(_ev(fd)))
-        warns: list[str] = []
-        if pm is None:
-            warns.append("no unity-gain crossing of |T| in the band: "
-                         "margins undefined here")
-        elif pm <= 0:
-            warns.append(f"UNSTABLE: phase margin {pm:.1f} deg")
-        elif pm < 45:
-            warns.append(f"low phase margin: {pm:.1f} deg")
+        h_fd = np.asarray(_ev(fd))
+        pm, fpm, gm, fgm = loop_margins(fd, h_fd)
+        from .analysis.loophealth import loop_readout
+
+        ro = loop_readout(fd, h_fd, tf=T, margins=(pm, fpm, gm, fgm))
+        from .analysis.loophealth import margin_warnings
+
+        warns: list[str] = margin_warnings(pm, ro.verdict) + ro.warnings
         if reference and h_ref is None:
             warns.append("no stb reference in this run (model only)")
         if stb_obj is not None and pm is not None and \
@@ -1876,7 +1993,12 @@ class SessionController:
             freqs=freqs, h=h, h_ref=h_ref, ref_label=ref_label,
             warnings=warns, tf=T,
             pm_deg=pm, pm_freq_hz=fpm, gm_db=gm, gm_freq_hz=fgm,
+            peak_db=ro.peak_db, peak_freq_hz=ro.f_peak_hz,
+            unity_crossings=ro.unity_crossings, gbw_hz=ro.gbw_hz,
+            crossover_shift=ro.crossover_shift,
+            stability_verdict=ro.verdict, margin_line=ro.margin_line(),
         )
+        r.hurwitz, r.hurwitz_note = _hurwitz_for(T)
         if form != "exact":
             r.simplified = True
             r.mag_err_db = float(T.achieved_mag_err_db)
@@ -1945,12 +2067,29 @@ class SessionController:
             return result
         if result.n_terms > self.TEMPLATE_MAX_TERMS:
             return result
+        from .analysis.template import factored_form as _fac
         from .analysis.template import template_form as _tpl
 
         try:
-            result.template_text = _tpl(result.tf).describe()
+            form = _tpl(result.tf)
+            text = form.describe()
+        except Exception:
+            return result
+        try:
+            # the same roots as the product a hand analysis writes
+            text += chr(10) + _fac(result.tf, form).describe()
         except Exception:
             pass
+        try:
+            # what the formulas rest on, and the conditions on the pairs
+            from .analysis.conditions import conditions_text
+
+            extra = conditions_text(result.tf, form)
+            if extra:
+                text += chr(10) + extra
+        except Exception:
+            pass
+        result.template_text = text
         return result
 
     def scan_ac_grounds(self, inp: str, out: str, *,

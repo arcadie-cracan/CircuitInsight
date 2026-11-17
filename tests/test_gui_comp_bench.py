@@ -287,6 +287,7 @@ def test_compensate_presents_its_own_column(qapp, tmp_path):
         w.close()
 
 
+@pytest.mark.slow
 def test_search_narrates_through_the_log(qapp, tmp_path):
     """The suggester's progress callback lands in the Log: a
     nine-minute screen used to show nothing after the start line."""

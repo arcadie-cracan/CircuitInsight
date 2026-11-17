@@ -188,6 +188,9 @@ class MarginLedger:
     stability: dict | None = None     # L-J: the closed-loop verdict and
     #                                   why the margins may mislead; see
     #                                   stability_certificate
+    readout: object = None            # loophealth.LoopReadout: peak,
+    #                                   crossings, GBW shift, warnings
+    anchor_note: str = ""             # how a root at the origin was read
 
     def fold(self, budget_deg: float = 2.0, budget_db: float = 0.5,
              pair_tol: float = 0.3):
@@ -246,9 +249,19 @@ class MarginLedger:
             head.append(f"GM {self.gm_db:.1f} dB at "
                         f"{self.f_180_hz / 1e6:.3g} MHz")
         lines = [" / ".join(head) if head else "no crossing in band"]
+        if self.anchor_note:
+            lines.append(self.anchor_note)
+        ro = self.readout
+        if ro is not None:
+            # the head already holds PM and GM
+            extra = ro.margin_line(margins=False)
+            if extra:
+                lines[0] += " / " + extra
         if self.stability:
             lines.append(f"{self.stability['verdict']}: "
                          f"{self.stability['reason']}")
+        if ro is not None:
+            lines += [f"warning: {w}" for w in ro.warnings]
         return lines + [e.describe() for e in self.fold()]
 
 
@@ -1384,15 +1397,24 @@ def stability_certificate(tf, *, f=None, m=None, acc=None, fu=None,
     # polynomial by its largest coefficient, which is fine for roots
     # of either and loses exactly the gain that D - N depends on
 
-    ex = tf._exact_coeffs
-    if ex is not None:
-        raw_n, raw_d = ex
-    else:
-        n, d = tf.num_den
-        subs = tf._subs_map()
-        raw_n = [c.xreplace(subs) for c in n.all_coeffs()]
-        raw_d = [c.xreplace(subs) for c in d.all_coeffs()]
-    closed = _closed_loop_roots(tf, raw_n, raw_d)
+    # the roots are the cost; cached on the TransferFunction so the
+    # loop-gain readout and the ledger root the same T once
+    # (dataclasses.replace with new values makes a new instance)
+    closed = getattr(tf, "__dict__", {}).get("_closed_loop_roots")
+    if closed is None:
+        ex = tf._exact_coeffs
+        if ex is not None:
+            raw_n, raw_d = ex
+        else:
+            n, d = tf.num_den
+            subs = tf._subs_map()
+            raw_n = [c.xreplace(subs) for c in n.all_coeffs()]
+            raw_d = [c.xreplace(subs) for c in d.all_coeffs()]
+        closed = _closed_loop_roots(tf, raw_n, raw_d)
+        try:
+            tf.__dict__["_closed_loop_roots"] = closed
+        except AttributeError:                       # no instance dict
+            pass
     big = float(np.max(np.abs(closed))) if len(closed) else 1.0
     z = int(np.sum(closed.real > rel_tol * np.maximum(np.abs(closed),
                                                        1e-12 * big)))
@@ -1457,6 +1479,77 @@ def stability_certificate(tf, *, f=None, m=None, acc=None, fu=None,
     return out
 
 
+_ORIGIN = 1e-15          # a root this far below the highest is at the origin
+_ORIGIN_SHIFT = 1e-6     # where an integrator's pole is read, against the lowest root
+_ORIGIN_CLEAR = 30.0     # a DC zero's first pole must be this far below f_u
+
+
+class _Shifted:
+    """A loop gain with its root at the origin taken off it, so that the
+    ledger has a DC value to anchor on: poles and zeros as given, and the
+    response of the original times the factor that makes the two agree."""
+
+    def __init__(self, tf, poles, zeros, factor):
+        self._tf, self._p, self._z, self._factor = tf, poles, zeros, factor
+
+    def poles(self):
+        return np.asarray(self._p, complex)
+
+    def zeros(self):
+        return np.asarray(self._z, complex)
+
+    def numeric(self, f):
+        f = np.asarray(f, float)
+        return np.asarray(self._tf.numeric(f)) * self._factor(1j * f)
+
+    def numeric_hp(self, f):
+        f = np.asarray(f, float)
+        read = getattr(self._tf, "numeric_hp", self._tf.numeric)
+        return np.asarray(read(f)) * self._factor(1j * f)
+
+
+def _off_origin(tf, poles, zeros):
+    """One root at the origin, read so that the ledger can anchor at DC.
+
+    An integrator's pole is moved to a millionth of the lowest other root:
+    it keeps its 90 degrees and its slope everywhere the margins are read.
+    A zero at DC is taken out together with the first pole, which ends the
+    rise it starts: above that pole the two cancel. The caller checks that
+    this pole is far below the crossover. Returns the shifted loop gain,
+    its roots, a note, and that first pole in Hz (None for an integrator)."""
+    top = max(float(np.max(np.abs(poles + zeros))), 1.0)
+    p0 = [x for x in poles if abs(x) < _ORIGIN * top]
+    z0 = [x for x in zeros if abs(x) < _ORIGIN * top]
+    rest_p = [x for x in poles if abs(x) >= _ORIGIN * top]
+    rest_z = [x for x in zeros if abs(x) >= _ORIGIN * top]
+    if len(p0) + len(z0) != 1 or not rest_p:
+        raise ValueError(
+            "origin singularity: the ledger anchors its shares at DC, and "
+            "reads one root at the origin, not "
+            f"{len(p0)} pole(s) and {len(z0)} zero(s)")
+    if p0:
+        low = min(abs(x) for x in rest_p + rest_z) * _ORIGIN_SHIFT
+        note = (f"an integrator: its pole is read at {low:.3g} Hz, a "
+                f"millionth of the lowest other root, where it keeps its "
+                f"90 deg")
+        return (_Shifted(tf, rest_p + [complex(-low)], rest_z,
+                         lambda jf: jf / (jf + low)),
+                rest_p + [complex(-low)], rest_z, note, None)
+    first = min(rest_p, key=abs)
+    if abs(first.imag) > 1e-9 * abs(first) or first.real > 0:
+        raise ValueError(
+            "origin singularity: the loop gain is zero at DC and its first "
+            "pole is not a real left-half-plane pole")
+    rest_p = [x for x in rest_p if x is not first]
+    if not rest_p:
+        raise ValueError("origin singularity: a zero at DC and one pole "
+                         "leave no roots to share the margin")
+    note = (f"zero at DC: read above its first pole at {abs(first):.3g} Hz, "
+            f"which is left out with the zero")
+    return (_Shifted(tf, rest_p, rest_z, lambda jf: (jf - first) / jf),
+            rest_p, rest_z, note, float(abs(first)))
+
+
 def margin_ledger(tf, *, system=None, f_lo: float | None = None,
                   f_hi: float | None = None,
                   n_grid: int = 2001) -> MarginLedger:
@@ -1471,11 +1564,11 @@ def margin_ledger(tf, *, system=None, f_lo: float | None = None,
     zeros = [complex(z) for z in np.asarray(tf.zeros(), complex)]
     if not poles:
         raise ValueError("the margin ledger needs at least one pole")
+    exact_tf, note, low_pole = tf, "", None
     mags = np.abs(np.asarray(poles + zeros))
-    if np.any(mags < 1e-12 * max(float(mags.max()), 1.0)):
-        raise ValueError(
-            "origin singularity (integrator): the ledger anchors its "
-            "shares at DC, which an origin root makes undefined")
+    if np.any(mags < _ORIGIN * max(float(mags.max()), 1.0)):
+        tf, poles, zeros, note, low_pole = _off_origin(tf, poles, zeros)
+        mags = np.abs(np.asarray(poles + zeros))
     if f_lo is None:
         f_lo = max(float(mags.min()) / 1e3, 1e-3)
     if f_hi is None:
@@ -1582,11 +1675,27 @@ def margin_ledger(tf, *, system=None, f_lo: float | None = None,
         key=lambda e: -(abs(e.phase_deg) if e.phase_deg is not None
                         else abs(e.mag_db) if e.mag_db is not None
                         else 0.0))
+    if low_pole is not None and (fu is None
+                                 or low_pole * _ORIGIN_CLEAR > fu):
+        raise ValueError(
+            f"the loop gain is zero at DC and its first pole, at "
+            f"{low_pole:.3g} Hz, is not {_ORIGIN_CLEAR:g} times below the "
+            f"crossover: there is no flat part to anchor the shares on")
     led = MarginLedger(pm_deg=pm, f_unity_hz=fu, gm_db=gm, f_180_hz=fgm,
                        entries=entries, phase_residual_deg=ph_res,
-                       mag_residual_db=mg_res)
+                       mag_residual_db=mg_res, anchor_note=note)
     try:
-        led.stability = stability_certificate(tf, f=f, m=m, acc=acc, fu=fu)
+        led.stability = stability_certificate(exact_tf, f=f, m=m, acc=acc,
+                                              fu=fu)
     except Exception:                                # noqa: BLE001
         led.stability = None                         # never fatal
+    try:
+        from .loophealth import loop_readout
+
+        # {} when the certificate failed: do not run it a second time
+        led.readout = loop_readout(f, h, tf=exact_tf,
+                                   certificate=led.stability or {},
+                                   margins=(pm, fu, gm, fgm))
+    except Exception:                                # noqa: BLE001
+        led.readout = None                           # never fatal
     return attribute_ledger(led, system) if system is not None else led

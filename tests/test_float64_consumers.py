@@ -29,7 +29,7 @@ def _assert_probative(tf):
     small -- otherwise the fixture no longer probes anything."""
     f = np.array([3e6, 3e7])
     want = np.asarray(TRUTH(2j * np.pi * f), complex)
-    got = np.asarray(tf.numeric(f))
+    got = np.asarray(tf.numeric_direct(f))
     assert np.max(np.abs(got - want) / np.abs(want)) > 0.9
 
 

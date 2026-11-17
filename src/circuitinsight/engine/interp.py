@@ -78,7 +78,7 @@ def default_workers() -> int:
     """Pool size for the dense-grid paths: all cores but one, capped.
     (The numeric-s path's _worker_cap reserves TWO cores for the GUI;
     these grid pools measured best leaving one.)"""
-    return min(_MAX_WORKERS, max(1, (os.cpu_count() or 2) - 1))
+    return min(_MAX_WORKERS, max(1, usable_cpu_count() - 1))
 
 
 def resolve_backend(n_dense_dets: int) -> str:
@@ -139,11 +139,186 @@ def _worker_cap() -> int:
     CPU against 211 s in the parent -- the solve is ~96% parallel, so this
     cap, not the serial reconstruction, sets the wall time. The former fixed
     10 left 22 of a 32-thread host idle. Scale with the machine instead,
-    keeping two cores for the GUI; CIRCUITINSIGHT_WORKERS overrides."""
+    keeping two cores for the GUI; CIRCUITINSIGHT_WORKERS overrides.
+
+    "The machine" is what this process may use, not what the host has: on
+    vega a Slurm portal job with a 2-CPU cpuset and a 4 GB memory limit saw
+    os.cpu_count() == 96, started about 100 workers and swapped 14 GB. The
+    CPU count therefore comes from usable_cpu_count(), and a readable
+    cgroup memory limit caps the pool at the workers that fit in it. The
+    explicit override is taken as given."""
     env = os.environ.get("CIRCUITINSIGHT_WORKERS", "").strip()
     if env.isdigit() and int(env) > 0:
         return int(env)
-    return max(1, (os.cpu_count() or 4) - 2)
+    cap = max(1, usable_cpu_count() - 2)
+    by_memory = _memory_worker_cap()
+    if by_memory is not None:
+        cap = min(cap, by_memory)
+    return cap
+
+
+def usable_cpu_count() -> int:
+    """CPUs this process may run on: the cpuset of a Slurm job or a
+    container, not the whole host. Every pool size and the estimator's
+    calibration key read this one number, so they always agree.
+
+    Python 3.13+ answers directly with os.process_cpu_count(); on older
+    versions Linux has os.sched_getaffinity(), which honours the cpuset;
+    elsewhere os.cpu_count() is all there is."""
+    fn = getattr(os, "process_cpu_count", None)
+    if fn is not None:
+        n = fn()
+        if n:
+            return n
+    aff = getattr(os, "sched_getaffinity", None)
+    if aff is not None:
+        try:
+            n = len(aff(0))
+        except OSError:
+            n = 0
+        if n:
+            return n
+    return os.cpu_count() or 1
+
+
+#: resident memory of one solver worker, measured on vega at about
+#: 100 – 150 MB; the cap takes the upper end
+_WORKER_RSS = 150 * 2**20
+#: room kept for the GUI process to grow while the pool runs
+_GUI_HEADROOM = 512 * 2**20
+#: a limit at or above this is the kernel's way of writing "unlimited"
+_NO_LIMIT = 2**60
+_CGROUP_ROOT = "/sys/fs/cgroup"
+
+
+def _read_text(path: str) -> str | None:
+    try:
+        with open(path, encoding="ascii") as f:
+            return f.read()
+    except (OSError, ValueError):
+        return None
+
+
+def _read_bytes_value(path: str) -> int | None:
+    """A cgroup byte count, or None when absent, "max" or unlimited."""
+    text = _read_text(path)
+    if text is None:
+        return None
+    text = text.strip()
+    if not text.isdigit():
+        return None
+    value = int(text)
+    return value if value < _NO_LIMIT else None
+
+
+def _inactive_file(stat_path: str, key: str) -> int:
+    """Reclaimable page cache from memory.stat, which the usage counters
+    include but the kernel gives back before it swaps."""
+    text = _read_text(stat_path) or ""
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == key and parts[1].isdigit():
+            return int(parts[1])
+    return 0
+
+
+def _cgroup_memory() -> tuple[int, int | None] | None:
+    """(limit, working set) of the tightest memory limit above this
+    process, or None when there is no readable limit.
+
+    The cgroup comes from /proc/self/cgroup: the v2 line "0::<path>" or
+    the v1 line whose controller list names "memory". Slurm puts the
+    limit on the job while the process sits in a step or task below it,
+    so the walk goes up to the hierarchy root and keeps the smallest
+    finite limit. The working set is usage minus inactive page cache,
+    read at the same level; None when unreadable."""
+    text = _read_text("/proc/self/cgroup")
+    if not text:
+        return None
+    v2_path = v1_path = None
+    for line in text.splitlines():
+        parts = line.strip().split(":", 2)
+        if len(parts) != 3:
+            continue
+        hid, controllers, path = parts
+        if hid == "0" and controllers == "":
+            v2_path = path
+        elif "memory" in controllers.split(","):
+            v1_path = path
+    if v1_path is not None:
+        base = f"{_CGROUP_ROOT}/memory"
+        rel = v1_path
+        limit_f, usage_f, stat_key = ("memory.limit_in_bytes",
+                                      "memory.usage_in_bytes",
+                                      "total_inactive_file")
+    elif v2_path is not None:
+        base = _CGROUP_ROOT
+        rel = v2_path
+        limit_f, usage_f, stat_key = ("memory.max", "memory.current",
+                                      "inactive_file")
+    else:
+        return None
+    best: tuple[int, int | None] | None = None
+    parts = [p for p in rel.split("/") if p]
+    for depth in range(len(parts), -1, -1):
+        d = "/".join([base, *parts[:depth]])
+        limit = _read_bytes_value(f"{d}/{limit_f}")
+        if limit is None or (best is not None and limit >= best[0]):
+            continue
+        usage = _read_bytes_value(f"{d}/{usage_f}")
+        if usage is not None:
+            usage = max(0, usage - _inactive_file(f"{d}/memory.stat",
+                                                  stat_key))
+        best = (limit, usage)
+    return best
+
+
+def _memory_worker_cap() -> int | None:
+    """How many workers fit under this process's cgroup memory limit,
+    or None when there is no such limit (Windows, macOS, an unlimited
+    Linux session). What is already in use counts against the limit,
+    since a portal job's limit also covers Virtuoso and the GUI; when
+    the usage is unreadable a fixed 1 GB stands in for it."""
+    mem = _cgroup_memory()
+    if mem is None:
+        return None
+    limit, used = mem
+    if used is None:
+        used = 2 * _GUI_HEADROOM
+    return max(1, (limit - used - _GUI_HEADROOM) // _WORKER_RSS)
+
+
+#: memory a direct solve (the expansion by minors, engine/polydet.py) may
+#: add to this process before it gives up, hand-over to sympy included.
+#: The largest fully symbolic answer of the survey of 2026-11-12, the
+#: Miller fixture's 223 554 terms, took 1.0 GB; the solves that passed
+#: 2 GB did not finish in 6 GB either. CIN_DIRECT_MEMORY_GB overrides it
+_DIRECT_MEMORY = 2 * 2**30
+#: ... and never less than this, however tight the cgroup: a small solve
+#: must still run
+_DIRECT_MEMORY_FLOOR = 128 * 2**20
+
+
+def direct_memory_budget() -> int:
+    """Bytes a direct solve may add to this process: _DIRECT_MEMORY (or
+    CIN_DIRECT_MEMORY_GB), or what the cgroup limit above this process
+    still leaves when that is less (a Slurm job, a container), the GUI's
+    headroom kept."""
+    want = _DIRECT_MEMORY
+    try:
+        asked = float(os.environ.get("CIN_DIRECT_MEMORY_GB", ""))
+        if asked > 0:
+            want = int(asked * 2**30)
+    except ValueError:
+        pass
+    mem = _cgroup_memory()
+    if mem is None:
+        return want
+    limit, used = mem
+    if used is None:
+        used = 2 * _GUI_HEADROOM
+    return max(_DIRECT_MEMORY_FLOOR,
+               min(want, limit - used - _GUI_HEADROOM))
 
 
 #: resolved once at import; the call sites still clamp to the local host, so

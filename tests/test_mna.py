@@ -252,3 +252,48 @@ def test_poles_survive_a_wide_coefficient_ladder():
     tfz = TransferFunction(expr=S ** 2 / (1 + S * sp.Float("1e-6")))
     z = tfz.zeros()
     assert len(z) == 2 and np.allclose(np.abs(z), 0.0)
+
+
+def _general_num_den(tf):
+    n, d = sp.fraction(sp.together(tf.expr))
+    return sp.Poly(sp.expand(n), tf.s), sp.Poly(sp.expand(d), tf.s)
+
+
+def test_num_den_reads_a_solved_answer_without_reparsing_it(resistive_ladder):
+    """num_den builds the Poly from the answer's own monomials: the same
+    polynomials, domain included, as together/expand/Poly, which spent
+    9 s re-parsing the 1597 s-free terms of an 8-stage ladder."""
+    for an, inp, out in ((resistive_ladder(5), "V1", "n5"),):
+        for keep in (None, []):
+            tf = an.tf(inp, out) if keep is None else an.tf(inp, out, keep=keep)
+            n, d = tf.num_den
+            gn, gd = _general_num_den(tf)
+            assert n == gn and d == gd
+            assert n.domain == gn.domain and d.domain == gd.domain
+
+
+def test_num_den_with_s_and_capacitors_matches_the_general_path():
+    an = Analyzer.from_cin(circuit([
+        vsrc("V1", "vin", "0"),
+        res("R1", "vin", "a", "1k"), cap("C1", "a", "0", "1p"),
+        res("R2", "a", "vout", "2k"), cap("C2", "vout", "0", "3p"),
+        cap("C3", "vin", "vout", "0.5p"),
+    ]))
+    tf = an.tf("V1", "vout")
+    n, d = tf.num_den
+    gn, gd = _general_num_den(tf)
+    assert n == gn and d == gd and d.domain == gd.domain
+    assert d.degree() == 2
+
+
+def test_num_den_falls_back_on_nested_fractions():
+    from circuitinsight.engine.mna import _poly_in
+
+    a, b = sp.symbols("a b", positive=True)
+    assert _poly_in(a + 1 / b, s) is None
+    assert _poly_in(a * (s + b), s) is None                # s inside a sum: expand first
+    assert _poly_in(s * a * (b + 1), s) is None            # not expanded: the general path
+    assert _poly_in(sp.Rational(1, 3) * a * s, s) is None  # rational: together() clears it there
+    assert _poly_in(2 * a * s + 3 * b, s) == sp.Poly(2 * a * s + 3 * b, s)
+    assert _poly_in(sp.sin(s) * a, s) is None
+    assert _poly_in(sp.Integer(0), s) == sp.Poly(0, s)

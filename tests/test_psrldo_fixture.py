@@ -43,6 +43,7 @@ def _db(x):
     return 20 * np.log10(np.abs(x))
 
 
+@pytest.mark.slow
 def test_full_load_loop_gain_psr_and_certificate():
     """At 50 mA and 100 pF the Tian loop gain reproduces stb wherever |T|
     is above -20 dB, the supply-to-output transfer reproduces the ac
@@ -74,6 +75,7 @@ def test_full_load_loop_gain_psr_and_certificate():
     assert not [p for p in H.poles() if p.real > 0]
 
 
+@pytest.mark.slow
 def test_the_first_sizing_is_unstable_and_the_certificate_says_so():
     """At 10 uA and 10 pF the first sizing (R3,4 = 200k) has a closed-loop
     pole pair in the right half-plane near 4.6 MHz: Spectre's stb reports

@@ -142,6 +142,7 @@ def test_greedy_adds_no_branch_it_does_not_need(sys_uncomp):
     assert m.achieved and len(m.branches) == 1
 
 
+@pytest.mark.slow
 def test_greedy_grows_two_branches_and_the_two_engines_agree(sys_uncomp):
     """Excluding the dominant Miller port forces two weaker branches to
     combine. The result must be stable, meet the goal, and -- the real

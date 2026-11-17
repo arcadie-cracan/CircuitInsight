@@ -63,7 +63,17 @@ def test_plan_keep_fits_budget_and_is_monotone():
     mid = an.plan_keep("Vin", "out", budget_s=big.estimate.seconds * 0.6,
                        fmin=10, fmax=1e5)
     assert set(mid.keep) <= set(big.keep)
-    assert mid.estimate.seconds <= big.estimate.seconds
+    # A smaller budget used to mean a cheaper plan, because every kept
+    # symbol doubled an interpolation grid. On this two-element circuit
+    # the unlimited plan is the expansion by minors, and it is priced
+    # (and measured: 5 ms against 7 ms) at or below the all-numeric
+    # s-sweep that an empty keep set falls back to. What still holds:
+    # a plan that claims to fit its budget does, and one that cannot
+    # is the numeric baseline, flagged.
+    if mid.feasible:
+        assert mid.estimate.seconds <= mid.budget_s
+    else:
+        assert mid.keep == [] and mid.estimate.path == "numeric-s"
 
 
 def test_plan_keep_flags_infeasible_budget():
@@ -88,21 +98,19 @@ def test_calibration_predict_regimes_and_spread():
     assert neg.predict(10.0, spread=20.0, parallel=False) > 0.0
 
 
-def test_calibration_cache_roundtrip():
+def test_calibration_cache_roundtrip(tmp_path):
     cal = Calibration(3.3, 0.02, 0.1, 1.2, -0.01, 0.0, "unit-test-platform", 5)
-    path = os.path.join(tempfile.gettempdir(), "ci_cal_roundtrip.json")
+    path = str(tmp_path / "ci_cal_roundtrip.json")
     save_calibration(cal, path)
     # platform mismatch -> load returns None (won't apply another machine's)
     assert load_calibration(path) is None
     os.remove(path)
 
 
-def test_calibrate_runs_and_installs_model():
+def test_calibrate_runs_and_installs_model(tmp_path):
     # a small ladder keeps calibration fast; verify it produces a usable,
     # platform-stamped model and installs it as active
-    path = os.path.join(tempfile.gettempdir(), "ci_cal_unit.json")
-    if os.path.exists(path):
-        os.remove(path)
+    path = str(tmp_path / "ci_cal_unit.json")
     prev = get_calibration()
     try:
         cal = calibrate(force=True, sections=5, max_seconds=2.0,
@@ -345,8 +353,12 @@ def test_a_plain_script_prices_with_the_cached_calibration(tmp_path,
     from dataclasses import replace as _replace
 
     from circuitinsight.analysis import estimate as est
+    from circuitinsight.engine import interp
 
     monkeypatch.setenv("CIRCUITINSIGHT_CACHE_DIR", str(tmp_path))
+    # the interpolation model is the subject: a circuit this small
+    # would take the expansion by minors and its own model
+    monkeypatch.setattr(interp, "PROBE_BACKEND", "qq")
     cached = _replace(est._DEFAULT_CAL, platform=est._platform_id(),
                       k_serial=7.0, k_parallel=7.0, n_obs_parallel=3,
                       k_bot=4.4, n_obs_bot=1)
@@ -421,22 +433,37 @@ def test_estimate_then_tf_teaches_the_calibration(tmp_path, monkeypatch):
     from dataclasses import replace as _replace
 
     from circuitinsight.analysis import estimate as est
+    from circuitinsight.engine import interp
 
     monkeypatch.setenv("CIRCUITINSIGHT_CACHE_DIR", str(tmp_path))
     est.set_calibration(_replace(est._DEFAULT_CAL,
                                  platform=est._platform_id()))
     an = Analyzer.from_cin(RC)
-    e = an.estimate_solve_time("Vin", "out", ["R", "C"])
+    # the interpolation solver, forced: a circuit this small takes the
+    # expansion by minors, which learns its own constants (below)
+    monkeypatch.setattr(interp, "PROBE_BACKEND", "qq")
+    e = an.estimate_solve_time("Vin", "out", ["R"])
     assert e.path == "interp"
     key = est.solve_key(e)
-    an.tf("Vin", "out", keep=["R"])                  # not what was priced
+    an.tf("Vin", "out", keep=["C"])                  # not what was priced
     assert getattr(est.get_calibration(), "n_obs_" + key) == 0
-    an.estimate_solve_time("Vin", "out", ["R", "C"])
-    an.tf("Vin", "out", keep=["R", "C"])
+    an.estimate_solve_time("Vin", "out", ["R"])
+    an.tf("Vin", "out", keep=["R"])
     assert getattr(est.get_calibration(), "n_obs_" + key) == 1
     assert getattr(est.load_calibration(), "n_obs_" + key) == 1
-    an.tf("Vin", "out", keep=["R", "C"])             # the estimate is spent
+    an.tf("Vin", "out", keep=["R"])                  # the estimate is spent
     assert getattr(est.get_calibration(), "n_obs_" + key) == 1
+
+    # a priced solve the expansion by minors serves marks its record
+    # and teaches the interpolation model nothing
+    monkeypatch.setattr(interp, "PROBE_BACKEND", None)
+    e = an.estimate_solve_time("Vin", "out", ["R", "C"])
+    assert e.path == "expand"
+    an.tf("Vin", "out", keep=["R", "C"])
+    assert interp.LAST_SOLVE["backend"] == "direct"
+    assert interp.LAST_SOLVE["observed"]
+    cal = est.get_calibration()
+    assert cal.n_obs_serial + cal.n_obs_parallel + cal.n_obs_bot == 1
 
 
 def test_pool_startup_is_priced_once_per_process(monkeypatch):
@@ -471,3 +498,13 @@ def test_pool_startup_is_priced_once_per_process(monkeypatch):
                        tempfile.mkdtemp(prefix="ci-cal-"))
     cal = est.observe_pool_startup(1.0)
     assert cal.pool_startup_s == pytest.approx(2.0) and cal.n_obs_startup == 2
+
+
+def test_an_expansion_estimate_prices_the_conversion_to_coefficients(resistive_ladder):
+    """On the expansion path the estimate carries the num_den price beside
+    the solve's, and says so; `seconds` stays the solve alone."""
+    an = resistive_ladder(5)
+    est = an.estimate_solve_time("V1", "n5")
+    assert est.path == "expand"
+    assert est.convert_s is not None and est.convert_s > 0
+    assert "coefficients of s" in str(est)

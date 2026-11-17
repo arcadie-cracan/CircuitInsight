@@ -40,6 +40,7 @@ def rig():
     return stripped, full
 
 
+@pytest.mark.slow
 def test_pair_locus_reproduces_the_fixture_poles(rig):
     """Installing the fixture's own 16 pF pair on the stripped bench
     must reproduce the intact fixture's closed-loop poles (known from
@@ -76,6 +77,7 @@ def test_with_branches_singleton_matches_with_branch(rig):
     assert np.allclose(a, b, rtol=1e-12)
 
 
+@pytest.mark.slow
 def test_recompensation_finds_the_symmetric_miller_pair(rig):
     """MFM re-compensation of the stripped fd bench: the suggester must
     find an achieving symmetric pair at the Miller port, annotate the

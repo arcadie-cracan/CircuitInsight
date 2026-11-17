@@ -2,6 +2,7 @@
 memoized expression lines, KaTeX and clipboard LaTeX. Depends on
 format only."""
 from __future__ import annotations
+import math
 from ...units import eng  # noqa: E402,F401  (re-exported: view.eng)
 from .format import SIG, _wrapped_product, latex_eng, op_unit
 
@@ -323,6 +324,9 @@ def _expr_lines(result, base: bool = True, wrap: bool = False,
     sign = "-" if float(a0) < 0 else ""
     numeric_a0 = (rf"{sign}{num_s}{unit_l}\quad"
                   rf"({result.dc_gain_db:.2f}\,\mathrm{{{dbu}}})")
+    if not math.isfinite(float(a0)):
+        # Z_in ~ 1/(s C_gs): no s = 0 value, which printed as nan
+        numeric_a0 = r"\text{no DC value}"
     if wrap:
         numeric_a0 = rf"\htmlData{{num=A0}}{{{numeric_a0}}}"
 

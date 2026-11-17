@@ -706,3 +706,42 @@ def test_contribution_ranks_the_list_and_lights_the_map(qapp):
                 assert g / top_g < 0.03, name
     finally:
         w.close()
+
+
+def test_stability_conditions_and_boundary_reach_the_bench(qapp, tmp_path):
+    """A loop gain solved with symbols kept carries its Lienard-Chipart
+    conditions into the Margins header, and a kept symbol's right-click
+    action finds the boundary along it."""
+    from circuitinsight.gui.app import MainWindow
+
+    w = MainWindow()
+    type(w).settings_path = None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            w.open_session(FIX / "miller" / "tb_ota2s_stb.cin.json",
+                           FIX / "miller" / "psf_stb", None)
+            r = w.controller.loop_gain("IPRB0",
+                                       keep=["gm_I0_MP2", "I0.Cc"])
+            w._show(r)
+        assert w.result is r and r.hurwitz is not None
+
+        ok, why = w._boundary_gate("I0.Cc")
+        assert ok and not why
+        ok, why = w._boundary_gate("I0.CL")
+        assert not ok and "not kept" in why
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            out = w.stability_boundary_sync("I0.Cc")
+        assert not out["out"].crossings
+        assert "no stability boundary" in w.statusBar().currentMessage()
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            w.margins_sync("IPRB0")
+        head = w._ml_head.text()
+        assert "stability: Lienard-Chipart conditions, order 5" in head
+        assert "D4:" in head and "inf" not in head
+    finally:
+        w.close()

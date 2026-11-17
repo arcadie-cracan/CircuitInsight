@@ -107,7 +107,8 @@ def _canonical_mosfet(raw: dict) -> dict[str, float]:
     # bulk junction conductances: at a sane bias they read gmin (1 pS) and
     # are left out, so they add no symbols; past the floor a junction
     # conducts and the device's g_bd/g_bs are real elements (a forward
-    # drain-bulk diode at a collapsed bias carried 53 mS, case 11)
+    # drain-bulk diode at a collapsed bias carried 53 mS in a flipped
+    # voltage follower)
     for k in ("gbd", "gbs"):
         v = _num(raw, k)
         if v is not None and abs(v) > JUNCTION_G_FLOOR:

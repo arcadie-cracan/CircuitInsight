@@ -3,6 +3,9 @@
 The interp path must produce SYMBOLICALLY IDENTICAL transfer functions —
 it is reconstruction, not approximation (docs/multilinear-solver-plan.md).
 """
+import os
+import subprocess
+import sys
 import warnings
 from pathlib import Path
 
@@ -208,12 +211,14 @@ def test_all_numeric_solve_is_cancellable():
 def test_parallel_s_sweep_matches_serial_exactly():
     """Above _S_SWEEP_PARALLEL_MIN dets the all-numeric sweep fans out to
     the worker pool; the reconstruction must be bit-identical to the
-    serial path. (Under a full suite run Qt is already imported and the
-    pool guard forces serial — the comparison still holds, it just
-    compares serial to serial; standalone runs exercise the pool.)"""
+    serial path. In a child process, so the pool really runs: once this
+    process has imported Qt the pool guard forces serial, and this test
+    used to compare serial to serial at a cost of minutes."""
+    code = """if True:
+    from circuitinsight import Analyzer
     from circuitinsight.engine import interp as I
 
-    n = 110                                      # L = n+1, dets = 2(n+1) >= 200
+    n = 24                                       # L = n+1, dets = 2(n+1) = 50
     inst = [{"name": "Vin", "device_type": "vsource",
              "terminals": {"p": "in", "n": "0"}}]
     prev = "in"
@@ -228,16 +233,19 @@ def test_parallel_s_sweep_matches_serial_exactly():
            "definitions": {"m": {"ports": [], "instances": inst}}}
     an = Analyzer.from_cin(cin)
 
+    assert 50 < I._S_SWEEP_PARALLEL_MIN
+    h_ser = an.tf("Vin", f"n{n}", keep=[])       # below the gate: serial
+    assert not I.pool_running()
+    assert I.LAST_SOLVE["n_dense_dets"] == 50
+
     I._S_CACHE.clear()
+    I._S_SWEEP_PARALLEL_MIN = 50                 # at the gate: the pool
     h_par = an.tf("Vin", f"n{n}", keep=[])
-    I._S_CACHE.clear()
-    old = I._S_SWEEP_PARALLEL_MIN
-    I._S_SWEEP_PARALLEL_MIN = 1 << 30            # force the serial path
-    try:
-        h_ser = an.tf("Vin", f"n{n}", keep=[])
-    finally:
-        I._S_SWEEP_PARALLEL_MIN = old
-    n1, d1 = h_par.num_den
-    n2, d2 = h_ser.num_den
-    assert sp.expand(n1.as_expr() * d2.as_expr()
-                     - d1.as_expr() * n2.as_expr()) == 0
+    assert I.pool_running()
+
+    assert h_par.num_den == h_ser.num_den
+    """
+    env = dict(os.environ, CIRCUITINSIGHT_WORKERS="2")
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
+    subprocess.run([sys.executable, "-c", code], check=True, env=env)

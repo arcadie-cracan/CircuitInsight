@@ -35,6 +35,7 @@ def test_rc_pole_belongs_to_r_and_c_equally():
     assert a.verified
 
 
+@pytest.mark.slow
 def test_folded_cascode_dominant_pole_is_owned_by_the_load(fc_system=None):
     """The OTA fact: the dominant pole is Sum(gds_out)/CL — so CL leads
     the attribution and the output-branch gds's follow. Every reported

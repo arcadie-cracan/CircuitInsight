@@ -153,6 +153,14 @@ class BandwidthReport:
             return float("nan")
         return self.f_zvtc / self.f_dominant
 
+    @property
+    def validity_text(self) -> str:
+        """validity as a reader should see it: '0.98', or 'not
+        applicable' where the number is NaN."""
+        if not self.validity_applicable:
+            return "not applicable"
+        return f"{self.validity:.3f}"
+
     def report(self) -> str:
         if self.validity_applicable:
             check = (f"true dominant pole {eng(self.f_dominant, 'Hz')}, "
@@ -246,7 +254,15 @@ def bandwidth_contributions(analyzer, inp: str | None = None,
     base = sp.Poly(_det(A_num), S)
     coeffs = list(reversed(base.all_coeffs()))          # ascending in s
     if not coeffs or coeffs[0] == 0:
-        raise MnaError("bandwidth report: singular network at DC")
+        k = next((i for i, c in enumerate(coeffs) if c != 0), None)
+        at = ("" if not k else f" ({k} natural frequenc"
+              f"{'y' if k == 1 else 'ies'} at s = 0)")
+        raise MnaError(
+            f"bandwidth report: the network has no DC solution{at}: with "
+            f"every reactance at its zero value a node is left floating, so "
+            f"zero-value time constants are not defined for it. Its transfer "
+            f"functions and impedances are still solved: use tf() or "
+            f"impedance(), whose result carries the poles at the origin")
     a = [QQ.from_sympy(c / coeffs[0]) for c in coeffs]  # a0 = 1
     a1 = a[1] if len(a) > 1 else QQ(0)
     a2 = a[2] if len(a) > 2 else QQ(0)

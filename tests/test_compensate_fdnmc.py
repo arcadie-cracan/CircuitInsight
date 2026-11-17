@@ -54,6 +54,7 @@ def test_mirror_branch_bookkeeping():
     assert s.mult == 1 and s.physical() == [("vcmfb", None)]
 
 
+@pytest.mark.slow
 def test_single_mirrored_pair_is_installed_and_exact_in_the_loop_gain(stripped):
     """One mirrored pair through the MULTI synthesizer: the twin is recorded,
     BOTH physical branches are installed, the area counts both elements, and
@@ -127,6 +128,7 @@ def test_two_mirrored_pairs_locus_is_exact(stripped):
     assert err < 1e-6
 
 
+@pytest.mark.slow
 def test_mirrored_synthesis_stops_at_one_pair_when_sufficient(stripped):
     """The fd two-stage is single-Miller: one mirrored pair meets the goal,
     so the synthesizer installs exactly one (no wasted second pair) -- and

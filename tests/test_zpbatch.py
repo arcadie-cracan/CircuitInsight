@@ -329,6 +329,7 @@ def test_worker_cap_scales_with_the_machine():
     time. A fixed 10 left 22 of a 32-thread host idle."""
     import os
 
+    from circuitinsight.engine import interp
     from circuitinsight.engine.interp import _worker_cap
 
     old = os.environ.get("CIRCUITINSIGHT_WORKERS")
@@ -336,7 +337,11 @@ def test_worker_cap_scales_with_the_machine():
         os.environ["CIRCUITINSIGHT_WORKERS"] = "17"
         assert _worker_cap() == 17             # explicit override wins
         os.environ.pop("CIRCUITINSIGHT_WORKERS")
-        assert _worker_cap() == max(1, (os.cpu_count() or 4) - 2)
+        cap = max(1, interp.usable_cpu_count() - 2)
+        by_memory = interp._memory_worker_cap()
+        if by_memory is not None:
+            cap = min(cap, by_memory)
+        assert _worker_cap() == cap
     finally:
         if old is None:
             os.environ.pop("CIRCUITINSIGHT_WORKERS", None)

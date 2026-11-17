@@ -389,6 +389,7 @@ def ldo():
     return H, template_form(H), exact
 
 
+@pytest.mark.slow
 def test_coupled_node_poles_are_milliken_10(ldo):
     """P4 and P6 of Milliken's (10), against the full model: each belongs
     to one capacitor's node, so each is 1/(R_node*C)."""
@@ -403,7 +404,8 @@ def test_coupled_node_poles_are_milliken_10(ldo):
     assert sp.simplify(p6.expr - 1 / (v["Ce"] * v["Re"])) == 0
     assert p6.displacement < 1e-9 and p6.reliable and p6.full_model
     text = tpl.describe()
-    assert "R_node = Rf1*Rf2/(Rf1 + Rf2), node pole of Cf2" in text
+    # the resistance the capacitor sees, written as the hand analysis does
+    assert "R_node = Rf1 || Rf2, node pole of Cf2" in text
     assert "1/(Ce*Re) rad/s" in text and "off the full model" in text
     # the statement is about the exact numbers, not the tool's own reading
     subs = H._subs_map()
@@ -449,6 +451,7 @@ def test_coupled_lines_leave_nothing_empty_or_unreadable(ldo):
                for g in tpl.poles + tpl.zeros)
 
 
+@pytest.mark.slow
 def test_simplified_tf_states_the_full_models_roots(ldo):
     """A simplified TF moves the coupled roots (2.81 and 3.11 MHz here, for
     2.305 and 3.979): each line goes back to the root of the full model,
@@ -556,3 +559,25 @@ def test_too_long_a_form_is_reported_by_size():
     assert line.long_terms is not None and line.long_terms > 20
     assert "too long to print" in line.describe()
     assert len(line.describe()) < template_mod._LONG_TEXT
+
+
+def test_coupled_roots_are_also_read_apart_with_what_that_costs(nested_gmc):
+    """A cubic's roots too close to read one by one within the budget are
+    still read as a hand analysis reads them, a real root from two
+    coefficients and a pair from three, each with its error against the
+    full model: the NGCC's 1 + s/f_2 + s^2/(f_2 f_3) + s^3/(f_2 f_3 f_4)
+    gives f_2 and the pair of f_3 f_4."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        H = nested_gmc().tf("VI", "vo")
+    form = template_form(H)
+    real = next(g for g in form.poles if g.cluster is not None and g.damping is None)
+    assert "taken apart: ~" in real.describe()
+    assert real.split_expr is not None
+    v = abs(complex(sp.N(real.split_expr.xreplace(H._subs_map())))) / (2 * np.pi)
+    assert v == pytest.approx(2e6, rel=1e-6)                   # f_2, since g_mf = g_m
+    assert 0.25 < real.split_displacement < 0.35               # against 2.94 MHz
+    pair = next(g for g in form.poles if g.damping is not None and g.index > 0)
+    text = pair.describe()
+    assert "taken apart: ~ w0 = sqrt(" in text
+    assert f"Q {1 / (2 * pair.damping):.3g}" in text           # Q beside zeta

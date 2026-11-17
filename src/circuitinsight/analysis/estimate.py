@@ -17,9 +17,14 @@ with (alpha, beta) a machine calibration from calibrate() -- fitted
 separately for the serial and parallel interp paths. t_det carries the
 per-circuit determinant cost; alpha the reconstruction/cancellation tail.
 The estimate is order-of-magnitude (circuit coefficient complexity adds
-uncertainty; grid<=4 uses the cheaper direct path and is a lower bound),
-which is what budget-driven keep-set *selection* needs -- pair with
-band_sensitivities() to keep the most impactful symbols.
+uncertainty), which is what budget-driven keep-set *selection* needs --
+pair with band_sensitivities() to keep the most impactful symbols.
+
+A solve that takes the expansion by minors instead (engine/polydet.py:
+keep=ALL, or a hybrid solve whose plan is small) is priced by its own
+model, analysis/direct_cost.py, from the plan's minor count and an
+estimate of the answer's term count. Its constants sit in the same
+Calibration record.
 
 The calibration is this machine's: the first estimate in a process loads
 the cached one (~/.cache/circuitinsight/calibration.json) unless a
@@ -43,7 +48,7 @@ from pathlib import Path
 import sympy as sp
 
 from ..engine.interp import (_PARALLEL_MIN_DETS, resolve_backend,
-                             default_workers)
+                             default_workers, usable_cpu_count)
 from ..engine.mna import S, MnaError, hybrid_split
 
 # lower bound on the spread-extrapolated alpha (best-case parallel amortization
@@ -145,6 +150,35 @@ class Calibration:
     # first parallel solve: measured, not fitted (0 = never measured)
     pool_startup_s: float = 0.0
     n_obs_startup: int = 0
+    # ---- the direct path, the expansion by minors (direct_cost.py):
+    # seconds per unit of each phase. Built-in values measured on the
+    # development machine; calibrate() measures this machine's on two
+    # ladders (n_samples_direct > 0 from then on) and every direct
+    # solve corrects them from its own phase times (n_obs_direct).
+    c_conv: float = 2.5e-4       # per matrix entry term converted
+    c_minor: float = 4.0e-7      # per minor planned, per unknown
+    c_ring: float = 6.0e-6       # per result term: ring arithmetic, GCD
+    c_prod: float = 2.5e-7       # per entry-times-minor product, per
+                                 # unknown (the numbers grow with depth)
+    c_handover: float = 6.0e-6   # per result term and (1 + its factors),
+                                 # handed to sympy
+    n_samples_direct: int = 0
+    n_obs_direct: int = 0
+    #: the model the five constants belong to: a cached record of
+    #: another version keeps its interpolation model and drops these
+    direct_model: int = 2
+
+    def predict_direct(self, entry_terms: float, minors: float,
+                       terms: float, factors: float,
+                       products: float = 0.0, dim: float = 1.0) -> float:
+        """Seconds of an expansion by minors with this many matrix
+        entry terms, minors, result terms, factors per term and
+        products in the plan, on a matrix of `dim` unknowns; 0.01 s of
+        fixed cost."""
+        return (0.01 + self.c_conv * entry_terms
+                + self.c_minor * minors * dim
+                + self.c_ring * terms + self.c_prod * products * dim
+                + self.c_handover * terms * (1.0 + factors))
 
     def predict(self, raw: float, spread: float, parallel: bool) -> float:
         if parallel:
@@ -192,7 +226,11 @@ def get_calibration() -> Calibration:
 
 
 def _platform_id() -> str:
-    return f"{platform.system()}-{platform.machine()}-cpu{os.cpu_count()}"
+    # the CPUs this process may use, as the pool sizes itself: a Slurm job
+    # with a 2-CPU cpuset on a 96-thread host must not reuse the timings
+    # learned by an unrestricted session there, nor teach them its own
+    return (f"{platform.system()}-{platform.machine()}"
+            f"-cpu{usable_cpu_count()}")
 
 
 def _cache_file(path: str | os.PathLike | None = None) -> Path:
@@ -211,7 +249,17 @@ def load_calibration(path=None) -> Calibration | None:
         cal = Calibration(**json.loads(_cache_file(path).read_text()))
     except Exception:
         return None
-    return cal if cal.platform == _platform_id() else None
+    if cal.platform != _platform_id():
+        return None
+    if cal.direct_model != Calibration.direct_model:
+        # the direct-path constants of another model version: their
+        # units differ, so they go back to the built-in values
+        d = _DEFAULT_CAL
+        cal = replace(cal, c_conv=d.c_conv, c_minor=d.c_minor,
+                      c_ring=d.c_ring, c_prod=d.c_prod,
+                      c_handover=d.c_handover, n_samples_direct=0,
+                      n_obs_direct=0, direct_model=d.direct_model)
+    return cal
 
 
 #: an observation may move the correction by at most this factor either
@@ -317,13 +365,23 @@ class SolveEstimate:
     matrix_dim: int
     coeff_spread: float          # log10 max/min |entry|, the alpha driver
     parallel: bool               # will the interp solver parallelize?
-    path: str                    # 'interp' | 'numeric-s' | 'direct'
+    path: str                    # 'interp' | 'expand' | 'numeric-s' | 'direct'
     seconds: float               # estimated wall-clock — see __str__
     backend: str = "qq"          # interp backend the auto selector will pick
     #: one-time worker-pool startup this process has yet to pay: nonzero
     #: only while the pool is not up and the solve would start it. NOT in
     #: `seconds` -- it is a per-process cost, and a second solve skips it
     startup_s: float = 0.0
+    #: path 'expand', the planned expansion by minors (engine/polydet.py):
+    #: the minors of its plan and the estimated terms of the answer,
+    #: numerator plus denominator. None on every other path.
+    minors: int | None = None
+    terms: float | None = None
+    #: path 'expand': the conversion of the answer to coefficients of s,
+    #: TransferFunction.num_den, which tf() does not run but almost
+    #: everything after it does. NOT in `seconds`, which the solve's
+    #: own wall-clock calibrates. Priced per term of the answer.
+    convert_s: float | None = None
 
     #: paths whose cost `seconds` actually models. 'direct' is NOT one of
     #: them: a symbolic determinant carries polynomial arithmetic through
@@ -342,13 +400,25 @@ class SolveEstimate:
     #: budgets against the numeric baseline and needs a number — but it
     #: is a planning heuristic here, not a prediction, and callers that
     #: SHOW it must gate on this tuple.
-    MODELLED = ("interp",)
+    #:
+    #: 'expand' is the planned expansion by minors: a fully symbolic
+    #: solve whose plan fits the budget, or a hybrid one the selector
+    #: routes there. It IS modelled (analysis/direct_cost.py), from the
+    #: plan's minor count and an estimate of the answer's term count.
+    #: 'direct' is what remains when the plan is declined: the
+    #: fraction-field determinant, unmodelled as before.
+    MODELLED = ("interp", "expand")
 
     def __str__(self) -> str:
         bk = f", {self.backend}" if self.backend not in ("qq", "qq-s") else ""
         shape = (f"grid {self.grid_size}, s-deg {self.s_degree}, "
                  f"{self.n_dets} dets, "
                  f"{'parallel' if self.parallel else 'serial'}{bk}")
+        if self.path == "expand":
+            conv = (f", then ~{self.convert_s:.2g}s to coefficients of s"
+                    if self.convert_s else "")
+            return (f"~{self.seconds:.3g}s  (direct expansion, "
+                    f"{self.minors} minors, ~{self.terms:.3g} terms{conv})")
         if self.path not in self.MODELLED:
             # no determinant count describes these paths, so don't print
             # one. The two are unmodelled for different reasons and say
@@ -383,6 +453,7 @@ class KeepPlan:
     estimate: SolveEstimate
     budget_s: float
     feasible: bool               # does even keep=[] fit the budget?
+    max_terms: int | None = None  # the readability limit, when one applied
 
     def report(self) -> str:
         if not self.feasible:
@@ -392,8 +463,9 @@ class KeepPlan:
                     f"{self.estimate.matrix_dim} nodes). Use "
                     f"frequency_response() for a numeric result, or raise the "
                     f"budget.")
-        lines = [f"keep-set for ~{self.budget_s:g}s budget "
-                 f"(est {self.estimate.seconds:.3g}s): {self.keep}"]
+        lines = [f"keep-set for ~{self.budget_s:g}s budget"
+                 + (f" and {self.max_terms} terms" if self.max_terms else "")
+                 + f" (est {self.estimate.seconds:.3g}s): {self.keep}"]
         if self.dropped:
             lines.append(f"  dropped (kept numeric): {self.dropped}")
         return "\n".join(lines)
@@ -546,10 +618,33 @@ def estimate_solve(analyzer, inp: str, out: str, keep,
     # so the interp model above does not describe it: for ALL, `seconds` is an
     # extrapolation of the wrong path and only `grid_size` (the size of the
     # symbol space) is a sound tractability signal. grid<=4 likewise goes direct.
-    # aligned with solve_tf: every hybrid solve runs interp now (the
-    # tiny-grid direct shortcut lost 4x at high s-degree and priced as
-    # 'not modelled'); direct remains only for keep=ALL
-    path = "direct" if is_all(keep) else "interp"
+    # aligned with solve_tf, by making the solver's own calls: keep=ALL
+    # plans the expansion by minors with the full budget, a hybrid
+    # solve asks the selector (cheap_direct_job). A planned expansion
+    # is path 'expand' and is priced by its own model, from the plan
+    # and an estimate of the answer's term count. A declined plan
+    # leaves the fraction-field determinant for ALL ('direct', not
+    # modelled: `seconds` is then the interpolation model's
+    # extrapolation and only the grid is a signal) and the
+    # interpolation solver for a hybrid solve.
+    from ..engine.mna import _direct_job, cheap_direct_job
+    from . import direct_cost
+
+    k_out = system.node_index[out]
+    if is_all(keep):
+        job = _direct_job(system.A, [system.z], [k_out], system)
+    else:
+        job = cheap_direct_job(system, list(keep), [system.z], [k_out])
+    minors = terms = None
+    if job is not None:
+        path = "expand"
+        minors = job.n_minors
+        seconds, terms = direct_cost.price(
+            system, job, k_out,
+            kept=None if is_all(keep) else len(kept_names),
+            grid=grid, s_degree=s_deg)
+    else:
+        path = "direct" if is_all(keep) else "interp"
     # keep=ALL is a sentinel, not a list: record what it actually keeps (every
     # symbol), so SolveEstimate.keep stays a plain, iterable list of names.
     requested = list(kept_names) if is_all(keep) else list(keep)
@@ -559,8 +654,17 @@ def estimate_solve(analyzer, inp: str, out: str, keep,
                          grid_size=grid, s_degree=s_deg, n_dets=n_dets,
                          matrix_dim=dim, coeff_spread=spread,
                          parallel=parallel, path=path, seconds=seconds,
-                         backend=backend if path == "interp" else "qq",
+                         backend=(backend if path == "interp" else
+                                  "direct" if path == "expand" else "qq"),
+                         minors=minors, terms=terms,
+                         convert_s=(None if terms is None
+                                    else _CONVERT_S_PER_TERM * terms),
                          startup_s=startup)
+
+
+#: num_den per term of the answer: 0.04 to 0.06 ms measured 2026-11-16 on
+#: ladders of 1597 to 75 025 terms in 16 to 24 symbols
+_CONVERT_S_PER_TERM = 6e-5
 
 
 #: per-worker startup (spawn + sympy/circuitinsight import) before this
@@ -619,7 +723,9 @@ def learn_from_solve(est: SolveEstimate, actual_s: float,
     default). Returns whether the per-path correction was updated; the
     telemetry is marked so a second learner (the GUI's) skips it.
 
-    Skipped when the estimate does not model the path, or when the solve
+    A solve the expansion by minors served teaches the direct-path
+    constants instead, whatever the estimate priced. Otherwise skipped
+    when the estimate is not the interpolation model's, or when the solve
     did not run the backend the estimate priced (a mod-p fallback to the
     QQ grid would teach the sparse model the dense path's cost)."""
     from ..engine import interp
@@ -631,7 +737,15 @@ def learn_from_solve(est: SolveEstimate, actual_s: float,
     startup = float(solve.get("pool_startup_s") or 0.0)
     if startup > 0:
         observe_pool_startup(startup, path)
-    if est.path not in est.MODELLED or solve.get("fell_back"):
+    if solve.get("backend") == "direct":
+        # the expansion by minors timed its own phases: each constant of
+        # its model learns from its own measurement (direct_cost.py),
+        # and its wall clock says nothing about the interpolation solver
+        from . import direct_cost
+
+        before = get_calibration().n_obs_direct
+        return direct_cost.observe_direct(solve, path).n_obs_direct > before
+    if est.path != "interp" or solve.get("fell_back"):
         return False
     priced = "bot" if est.backend == "bot" else "qq"
     ran = "bot" if solve.get("backend") == "bot" else "qq"
@@ -723,11 +837,21 @@ def calibrate(force: bool = False, max_seconds: float = 3.0,
     pool is unavailable it degrades to serial timings, which the model then
     reflects faithfully. force=True re-measures despite a cache;
     max_seconds caps the largest solve (bounds runtime)."""
+    def with_direct():
+        # the direct path's five constants, half a second on two
+        # ladders; a cached record that already holds them is kept
+        try:
+            from . import direct_cost
+
+            return direct_cost.calibrate_direct(cache_path=cache_path)
+        except Exception:                         # noqa: BLE001
+            return get_calibration()     # the built-in constants stay
+
     if not force:
         cached = load_calibration(cache_path)
         if cached is not None:
             set_calibration(cached)
-            return cached
+            return with_direct()
 
     from ..analyzer import Analyzer
 
@@ -791,16 +915,47 @@ def calibrate(force: bool = False, max_seconds: float = 3.0,
         cal.n_obs_startup = 1
     save_calibration(cal, cache_path)
     set_calibration(cal)
-    return cal
+    return with_direct()
+
+
+#: a solve the planner may run to count the terms of an answer exactly,
+#: and the most it spends on such counts in one plan
+_EXACT_COUNT_S = 1.0
+_EXACT_COUNT_TOTAL_S = 4.0
+
+
+def _exact_terms(analyzer, inp: str, out: str, keep) -> int:
+    """Terms of the answer, numerator plus denominator, by solving. The
+    expansion by minors counts them as it hands the answer over (the
+    solve record); expanding the expression again would cost more than
+    the solve."""
+    from ..engine import interp
+
+    tf = analyzer.tf(inp, out, keep=keep)
+    rec = interp.LAST_SOLVE or {}
+    if rec.get("backend") == "direct" and rec.get("terms"):
+        return int(rec["terms"])
+    n, d = tf.num_den
+    return sum(len(sp.Add.make_args(c)) for c in n.all_coeffs() + d.all_coeffs())
 
 
 def plan_keep(analyzer, inp: str, out: str, budget_s: float,
               metric: str = "complex", fmin: float | None = None,
-              fmax: float | None = None, max_keep: int = 16) -> KeepPlan:
+              fmax: float | None = None, max_keep: int = 16,
+              max_terms: int | None = None) -> KeepPlan:
     """Choose the largest band-ranked keep-set whose estimated symbolic
     solve fits `budget_s`. Ranks symbols by band_sensitivities(), then
     greedily adds them (most impactful first) while the estimate stays
-    within budget."""
+    within budget.
+
+    `max_terms` adds a limit on the answer's size, numerator plus
+    denominator. Time no longer bounds it: the expansion by minors
+    solves sixteen kept symbols on a small amplifier in a tenth of a
+    second, and the answer is then too long to read, to template or to
+    hang sliders on. The estimator's term count for a hybrid solve is an
+    upper bound, so when it passes the limit and the solve is cheap the
+    planner solves and counts exactly; the count only grows as symbols
+    are added, so the first one past the limit ends the plan."""
     ranked = [n for n, _ in
               analyzer.band_sensitivities(inp, out, metric, fmin, fmax).ranking]
     ranked = ranked[:max_keep]
@@ -811,15 +966,33 @@ def plan_keep(analyzer, inp: str, out: str, budget_s: float,
 
     chosen: list[str] = []
     est = estimate_solve(analyzer, inp, out, chosen, _probe_cache=cache)
+    counted_s, last_count_s = 0.0, None
     for name in ranked:                          # greedily add while it fits
         e = estimate_solve(analyzer, inp, out, chosen + [name],
                            _probe_cache=cache)
         if e.seconds > budget_s:
             break
+        if max_terms is not None and e.terms is not None \
+                and e.terms > max_terms:
+            # is a count affordable? The estimate carries the loose
+            # bound, so once a count has been taken its own time is the
+            # better guide: the next symbol adds little to the solve
+            expect = e.seconds if last_count_s is None else last_count_s
+            if e.path != "expand" or expect > _EXACT_COUNT_S \
+                    or counted_s + expect > _EXACT_COUNT_TOTAL_S:
+                break                            # the bound is all we have
+            t0 = time.perf_counter()
+            terms = _exact_terms(analyzer, inp, out, chosen + [name])
+            last_count_s = time.perf_counter() - t0
+            counted_s += last_count_s
+            if terms > max_terms:
+                break
+            e = replace(e, terms=float(terms))
         chosen, est = chosen + [name], e
     dropped = [n for n in ranked if n not in chosen]
     return KeepPlan(keep=chosen, dropped=dropped, estimate=est,
-                    budget_s=budget_s, feasible=est.seconds <= budget_s)
+                    budget_s=budget_s, feasible=est.seconds <= budget_s,
+                    max_terms=max_terms)
 
 
 def observe_phases(eval_s: float, recon_s: float, key: str = "parallel",

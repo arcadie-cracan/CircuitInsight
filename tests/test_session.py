@@ -474,6 +474,7 @@ def test_equivalent_elements_are_spelled_out():
     assert c.equivalent_elements() == []
 
 
+@pytest.mark.slow
 def test_matched_symbols_are_named_after_the_member_on_the_signal_path():
     """A match group's shared symbols carry ONE member's name. It used
     to be whichever came first in the group tuple, so the cascode

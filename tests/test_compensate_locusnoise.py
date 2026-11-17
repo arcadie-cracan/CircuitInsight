@@ -72,6 +72,7 @@ def stripped():
             an.flat.ground, "FDPRB.IPRB_DM", an._alias)
 
 
+@pytest.mark.slow
 def test_fd_decisions_are_unchanged_by_the_relative_test(stripped):
     """On the real fd bench the reduced characteristic polynomial is low
     degree and well conditioned, so absolute and relative tests AGREE: the

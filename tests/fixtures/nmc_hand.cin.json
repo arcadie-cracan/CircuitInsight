@@ -1,0 +1,21 @@
+{
+  "cin_version": "0.1",
+  "design": { "name": "nmc_leung2001", "source": { "kind": "hand" },
+    "note": "Three-stage NMC amplifier of Leung and Mok, IEEE TCAS-I 48(9) 2001, Fig. 5 (and the TCAS-II 48(4) 2001 brief, Fig. 1): stages -gm1, +gm2, -gmL with Ro1/Cp1, Ro2/Cp2, RL/CL; Cm1 from V1 to Vout, Cm2 from V2 to Vout. Values of the paper's Fig. 6 example: gm1 = 100 uS, gm2 = 50 uS, gmL = 1 mS, CL = 10 pF, Cm1 = 4 pF, Cm2 = 1 pF (eqs. (15), (16)). The paper gives no output resistances or parasitics: Ro1 = Ro2 = 1 Mohm and RL = 50 kohm (108 dB, the DC gain of its Fig. 6 plot) and Cp1 = Cp2 = 10 fF are this model's assumption." },
+  "top": "main",
+  "ground": ["0"],
+  "definitions": { "main": { "ports": [], "instances": [
+    { "name": "V1", "device_type": "vsource", "terminals": { "p": "vin", "n": "0" } },
+    { "name": "G1", "device_type": "vccs", "terminals": { "p": "v1", "n": "0", "cp": "vin", "cn": "0" }, "params": { "gm": "100u" } },
+    { "name": "Ro1", "device_type": "resistor", "terminals": { "p": "v1", "n": "0" }, "params": { "r": "1Meg" } },
+    { "name": "Cp1", "device_type": "capacitor", "terminals": { "p": "v1", "n": "0" }, "params": { "c": "10f" } },
+    { "name": "G2", "device_type": "vccs", "terminals": { "p": "0", "n": "v2", "cp": "v1", "cn": "0" }, "params": { "gm": "50u" } },
+    { "name": "Ro2", "device_type": "resistor", "terminals": { "p": "v2", "n": "0" }, "params": { "r": "1Meg" } },
+    { "name": "Cp2", "device_type": "capacitor", "terminals": { "p": "v2", "n": "0" }, "params": { "c": "10f" } },
+    { "name": "GL", "device_type": "vccs", "terminals": { "p": "out", "n": "0", "cp": "v2", "cn": "0" }, "params": { "gm": "1m" } },
+    { "name": "RL", "device_type": "resistor", "terminals": { "p": "out", "n": "0" }, "params": { "r": "50k" } },
+    { "name": "CL", "device_type": "capacitor", "terminals": { "p": "out", "n": "0" }, "params": { "c": "10p" } },
+    { "name": "Cm1", "device_type": "capacitor", "terminals": { "p": "v1", "n": "out" }, "params": { "c": "4p" } },
+    { "name": "Cm2", "device_type": "capacitor", "terminals": { "p": "v2", "n": "out" }, "params": { "c": "1p" } }
+  ] } }
+}
