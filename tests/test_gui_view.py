@@ -189,6 +189,58 @@ def test_kept_capacitor_appears_in_dominant_pole(session):
         "kept capacitance absent from the simplified p_1"
 
 
+def test_the_display_counts_terms_as_the_expression_would(session):
+    """_raw_tf_lines decides "too big to show" from the count of
+    Add.make_args(poly.as_expr()) and reads it off the Poly instead."""
+    import sympy as sp
+
+    from circuitinsight.gui.view.simplify import _expr_terms
+
+    x, y, s = sp.symbols("x y s")
+    polys = [sp.Poly(0, s, domain=sp.ZZ[x]),
+             sp.Poly(x + y, s, domain=sp.ZZ[x, y]),
+             sp.Poly((x + y) * s ** 2 + x * s + (x * y + 3), s,
+                     domain=sp.ZZ[x, y])]
+    keep = ["gm_I0_MN1", "gds_I0_MN1", "gds_I0_MP1", "cdb_I0_MP1"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for r in (session.solve("VIND", "vout", keep),
+                  session.simplify("VIND", "vout", keep,
+                                   mag_db=1.0, phase_deg=5.0)):
+            polys += list(r.tf.num_den)
+    for p in polys:
+        assert p.domain.is_PolynomialRing
+        assert _expr_terms(p) == len(sp.Add.make_args(p.as_expr()))
+
+
+def test_the_display_reads_the_dc_gain_without_simplifying(
+        session, monkeypatch):
+    """round_expr cancels H(0) to one rational function whatever form it
+    is handed, so the display skips the simplify inside dc_gain() and
+    prints the same A0."""
+    import dataclasses
+
+    from circuitinsight.engine.mna import TransferFunction
+    from circuitinsight.gui.view.simplify import _dc_ratio
+
+    keep = ["gm_I0_MN1", "gds_I0_MN1", "gds_I0_MP1"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r = session.solve("VIND", "vout", keep, points=7)
+    tf = r.tf
+    fresh = dataclasses.replace(tf)
+    fresh.__dict__.pop("_dc_gain", None)
+    assert view.round_expr(_dc_ratio(fresh), factored=True) ==         view.round_expr(tf.dc_gain(), factored=True)
+
+    def refuse(self):
+        raise AssertionError("the display simplified the dc gain")
+
+    monkeypatch.setattr(TransferFunction, "_dc_gain_uncached", refuse)
+    bare = dataclasses.replace(r, tf=fresh)
+    lines = view._expr_lines(bare)
+    assert lines[0][0].startswith("A_{V0}") and "g_{m" in lines[0][1]
+
+
 @pytest.fixture(scope="module")
 def miller_reduced():
     """The paper's reduced 2nd-order two-stage solve, shared across tests."""
@@ -223,7 +275,10 @@ def test_reduced_solve_shows_symbolic_eq4_and_signs(miller_reduced):
     for lbl in ("N(s) =", "D(s) ="):
         assert r"1 \cdot" not in labels[lbl], labels[lbl][:80]
         assert not labels[lbl].startswith("1.0"), labels[lbl][:80]
-    assert any("exact\\ symbolic" in tex for _, tex in lines)   # not the corner note
+    # the note says how the form was made, never "exact" for a pruned one
+    note = [tex for _, tex in lines if tex.startswith(r"\mathrm{N,D:")]
+    assert note and r"symbolic\ coefficients" in note[0]   # not the corners
+    assert r"lowest\ order" in note[0] and "exact" not in note[0]
 
     # eq (6) signs mirror the numeric s-plane roots
     assert r.poles_hz[0].real < 0                     # dominant pole in the LHP
@@ -232,6 +287,11 @@ def test_reduced_solve_shows_symbolic_eq4_and_signs(miller_reduced):
         return "-" in tex[:15]           # p_1 negative, z_1 positive
     assert _neg(labels["p_1 ="])          # -> p_1 shown negative (LHP)
     assert not _neg(labels["z_1 ="])      # -> z_1 shown positive (RHP)
+    # the LHP pole's minus is factored out in front, not spread over the
+    # numerator's terms (user preference)
+    assert labels["p_1 ="].startswith("-")
+    assert labels["p_1 ="].count("-") == 1, labels["p_1 ="]
+    assert not labels["z_1 ="].startswith("-")
 
 
 def test_expr_katex_payload(miller_reduced):
@@ -462,6 +522,54 @@ def test_legend_survives_deletion_and_short_canvases(result):
     assert bb.y0 >= -1.0, f"legend clipped below the figure ({bb.y0:.1f})"
 
 
+def test_an_opened_lowest_order_form_has_a_reference_and_its_half():
+    """Usability rerun: with the loop opened the run's closed-loop AC
+    curve does not apply, and the Error tab stood empty; the result is
+    now read against its own exact solution. The 0.5 in its GBW is the
+    input balun's, which puts half of VIND on vin_p -- the numerals
+    line says so, where it said only "a pure number"."""
+    from matplotlib.figure import Figure
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(MILLER / "tb_ota2s_stb.cin.json",
+                                   MILLER / "psf_stb", cap_model="matrix")
+        c.set_matches(*c.suggest_matches())
+        low = c.attach_template(c.reduce_solve(
+            "VIND", "vout", ["gm_I0_MP2", "gm_I0_MN0", "I0.Cc", "CL"],
+            fmin=1.0, fmax=1e8, strategy="plain", opened="IPRB0",
+            strategy_opts={"gain_db": 1.0, "phase_deg": 10.0}))
+    assert low.h_ref is not None and low.ref_label == "exact, loop open"
+    fig = view.error_figure(low, fig=Figure(figsize=(5.2, 3.0)))
+    assert "model − exact, loop open" in fig.axes[0].get_title()
+    numerals = next(ln for ln in low.template_text.splitlines()
+                    if ln.startswith("numerals:"))
+    assert ("is a pure number, from the ideal balun I5, which puts half "
+            "of VIND on vin_p") in numerals
+    assert c._balun_notes("VSUP") == {}
+
+
+def test_a_collapsed_canvas_still_takes_a_loop_gain():
+    """Field report, emulated study: the Margins pane's full-height
+    toggle collapses the plot pane to 0 px; the next solve drew its
+    loop gain into a figure 0 px tall, the margin markers raised
+    'Singular matrix', and the solve's done-handler stopped there --
+    the status never cleared and Solve stayed disabled."""
+    from matplotlib.figure import Figure
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(MILLER / "tb_ota2s_stb.cin.json",
+                                   MILLER / "psf_stb", cap_model="matrix")
+        r = c.loop_gain("IPRB0")
+    for size in ((5.2, 0.0), (0.0, 4.0)):
+        fig = Figure(figsize=size)
+        view.bode_figure(r, fig=fig)
+        assert len(fig.axes) == 2
+        view.error_figure(r, fig=Figure(figsize=size))
+        view.expr_figure(r, fig=Figure(figsize=size))
+
+
 def test_prepare_display_prewarms_the_expression_lines(result):
     """The 3-second freeze at solve completion: _expr_lines runs
     cancel/nsimplify over the whole result and executed on the GUI
@@ -525,5 +633,194 @@ def test_conjugate_pair_factor_reads_q_explicitly():
 
     tex = _factor_tex("pair", complex(-95e6, 177e6))   # |r| ~ 201 MHz
     assert tex.count("201") == 2          # ONE f0, in both denominators
-    assert "1.06 \cdot" in tex           # Q, visible as itself
+    assert r"1.06 \cdot" in tex          # Q, visible as itself
     assert "1 +" in tex                   # LHP pair reads with + signs
+
+
+def test_the_summary_leads_with_the_answer():
+    """The Summary's first lines are the headline: the loop condition,
+    the DC value, the poles and zeros as a designer reads them, and one
+    accuracy statement; the designer form follows under "detail"."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(MILLER / "tb_ota2s_stb.cin.json",
+                                   MILLER / "psf_stb", cap_model="matrix")
+        c.set_matches(*c.suggest_matches())
+        exact = c.attach_template(c.solve("VIND", "vout",
+                                          ["gm_I0_MP2", "I0.Cc"]))
+        low = c.reduce_solve("VIND", "vout", ["gm_I0_MP2", "I0.Cc"],
+                             fmin=1.0, fmax=1e8, strategy="plain",
+                             strategy_opts={"gain_db": 1.0,
+                                            "phase_deg": 10.0})
+    lines = view.summary_text(exact).splitlines()
+    assert lines[1].strip() == "closed loop through IPRB0"
+    assert lines[2].startswith("DC gain")
+    assert "pair (ζ 0.77)" in lines[3] and "RHP" in lines[4]
+    # the lowest pole of a pair has no formula: one plain line says why
+    assert lines[5].startswith("formulas: the lowest pole has no formula")
+    assert "complex pair" in lines[5]
+    assert lines[6] == "accuracy: exact, no approximation"
+    assert lines[8] == "detail"
+    acc = view.accuracy_line(low).replace(" ", " ")
+    assert acc.startswith("accuracy: lowest order, lowered to ")
+    assert "of the full model over 1 Hz–100 MHz" in acc
+    # one verdict, then the figure: never "within" and "over" together
+    from types import SimpleNamespace
+
+    def line(score):
+        r = SimpleNamespace(reduced_order=True, poles_hz=[1.0, 2.0],
+                            band_score=score, band_score_unit="x budget",
+                            mag_err_db=0.5, band_fmin=1.0, band_fmax=1e8)
+        return view.accuracy_line(r).replace(" ", " ")
+
+    assert ("the displayed form within the allowed error of the full "
+            "model over 1 Hz–100 MHz: 0.62× of it (0.5 dB)") in line(0.62)
+    over = line(3.3)
+    assert ("the displayed form NOT within the allowed error of the "
+            "full model over 1 Hz–100 MHz: 3.3× of it (0.5 dB)") in over
+    assert "over the allowed error" not in over
+    # an unstable model leads with the instability and never reads as
+    # within the allowed error (usability rerun: "within ... --
+    # UNSTABLE MODEL" taken for a validated model)
+    r = SimpleNamespace(reduced_order=True, poles_hz=[1.0, 2.0],
+                        band_score=0.99, band_score_unit="x budget",
+                        mag_err_db=0.99, band_fmin=1.0, band_fmax=1e8,
+                        unstable_model=True)
+    bad = view.accuracy_line(r).replace(" ", " ")
+    assert bad.startswith("accuracy: lowest order, lowered to 2 poles, the "
+                          "displayed form: UNSTABLE MODEL")
+    assert "within" not in bad
+    assert "0.99× of the allowed error, does not make it usable" in bad
+    # with the record: a working circuit over the allowed error is named
+    # in the same line, and an exact solve no longer says "no
+    # approximation" above it
+    led = {"circuit_score": 3.55,
+           "entries": [{"step": "matches (2 group(s))", "score": 3.55,
+                        "exact": False},
+                       {"step": "gmb bundle", "score": None,
+                        "exact": True}]}
+    ex = view.accuracy_line(exact, led)
+    assert ex == ("accuracy: the solve is exact; the working circuit is "
+                  "NOT within the allowed error of the imported one: "
+                  "3.5× of it, from matches (2 group(s)) at 3.5×")
+    assert view.accuracy_line(exact, {"circuit_score": 0.4,
+                                      "entries": led["entries"]}) == \
+        "accuracy: exact, no approximation"
+    assert "NOT within the allowed error of the imported one" in \
+        view.summary_text(exact, led)
+    roots = view.headline_roots([-1e6, complex(-1e7, 1e7),
+                                 complex(-1e7, -1e7), 5e8])
+    assert roots.replace(" ", " ") == \
+        "1 MHz, 14.1 MHz pair (ζ 0.71), 500 MHz RHP"
+
+
+def test_copy_latex_gives_the_displayed_form():
+    """The LaTeX copy is the Expression pane's lines as one align*
+    block, signs folded into the operators."""
+    import sympy as sp
+
+    from circuitinsight.gui.view.format import latex_eng
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(MILLER / "tb_ota2s_stb.cin.json",
+                                   MILLER / "psf_stb", cap_model="matrix")
+        c.set_matches(*c.suggest_matches())
+        r = c.solve("VIND", "vout", ["gm_I0_MP2", "I0.Cc"])
+    tex = view.display_latex(r)
+    assert tex.startswith(r"\begin{align*}") and tex.endswith(
+        r"\end{align*}")
+    assert "&=" in tex and r" \\" in tex
+    assert "+ -" not in tex
+    g = sp.Symbol("gm_I0_MP2")
+    assert latex_eng(sp.Float(-994.7e-15) + g).startswith("- 994.7")
+    assert latex_eng(sp.Float(-1.0) * g + sp.Symbol("Cc")) == \
+        latex_eng(sp.Symbol("Cc") - g)
+
+
+def test_the_form_note_says_how_the_form_was_made():
+    """The note under a designer form names how it was made, and a
+    lowest-order form over its allowed error says so beside the form,
+    so the copied LaTeX carries it too."""
+    from types import SimpleNamespace
+
+    from circuitinsight.gui.view.simplify import _made_tex, _over_tex
+
+    def res(**kw):
+        base = dict(reduced_order=False, simplified=False,
+                    poles_hz=[1.0, 2.0], band_score=None,
+                    band_score_unit="x budget")
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    assert _made_tex(res()) == ""
+    assert _made_tex(res(simplified=True)) == \
+        r"terms\ pruned,\ all\ poles\ kept"
+    low = res(simplified=True, reduced_order=True)
+    assert _made_tex(low) == r"lowest\ order,\ 2\ poles"
+    assert _over_tex(low) == ""
+    assert _over_tex(res(reduced_order=True, band_score=0.8)) == ""
+    over = _over_tex(res(reduced_order=True, band_score=3.2))
+    assert over.startswith(r"\mathrm{NOT\ within\ the\ allowed\ error")
+    assert r"3.2\times\mathrm{\ of\ it.}" in over
+
+
+@pytest.mark.slow
+def test_loop_gain_fidelity_is_judged_where_the_loop_matters():
+    """The exact Miller loop gain tracks stb within 1 dB wherever |T| is
+    above -30 dB; the lumped model leaves stb only above 1 GHz, where
+    |T| is -45 dB. The Summary's vs-sim line quotes the first and gives
+    the whole sweep's worst point beside it, not 24.5 dB alone."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(MILLER / "tb_ota2s_stb.cin.json",
+                                   MILLER / "psf_stb")
+        r = c.loop_gain("IPRB0")
+    fw = view.fidelity_window(r, loop=True)
+    assert fw["dmag"] < 1.0 and not fw["whole"]
+    assert fw["all_dmag"] > 20.0 and fw["f_worst"] > 1e9
+    assert fw["hi"] < 1e9
+    txt = view.summary_text(r)
+    line = next(ln for ln in txt.splitlines() if ln.startswith("vs sim"))
+    assert line.startswith(f"vs sim  : {fw['dmag']:.3f} dB")
+    assert "where |T| ≥ -30 dB" in line
+    assert "over the whole sweep" in txt
+
+
+def test_the_summary_names_the_reactances_shown_as_numbers():
+    """Usability rerun: the Lowest order form leaves the reactances to
+    the reduction, and Cc and CL vanished from a student's formula into
+    numerals. The kept reactances that are not letters of the formula
+    are named."""
+    from types import SimpleNamespace
+
+    import sympy as sp
+
+    from circuitinsight.gui.view.report import reactances_as_numbers
+
+    tf = SimpleNamespace(expr=sp.Symbol("gm_I0_MP2") / sp.Symbol("I0_Cc"))
+    r = SimpleNamespace(reactances_kept=("I0_Cc", "CL", "kgg_I0_MP1"), tf=tf)
+    assert reactances_as_numbers(r) == ["CL", "kgg_I0_MP1"]
+    assert reactances_as_numbers(SimpleNamespace(tf=tf)) == []
+
+
+def test_copied_latex_takes_no_micro_sign_and_an_over_budget_gbw_says_so():
+    r"""Usability rerun: the copied block wrote \mathrm{µ}, which pdflatex
+    rejects; and on the 5T OTA a lowest-order form 7.4x over its allowed
+    error printed its GBW with nothing beside it."""
+    from circuitinsight.analysis.template import template_form
+
+    assert view.for_paste(r"80.09\,\mathrm{µ} + g") == r"80.09\,\mu + g"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(MILLER / "tb_ota2s_stb.cin.json",
+                                   MILLER / "psf_stb", cap_model="matrix")
+        r = c.solve("VIND", "vout", ["gm_I0_MN0", "gm_I0_MP2", "I0_Cc"],
+                    opened="IPRB0")
+    assert "µ" not in view.display_latex(r)
+    form = template_form(r.tf)
+    gbw = [ln for ln in form.describe().splitlines() if ln.startswith("GBW")]
+    assert gbw and "NOT within" not in gbw[0]
+    form.over_budget = True
+    gbw = [ln for ln in form.describe().splitlines() if ln.startswith("GBW")]
+    assert "from a form NOT within its allowed error" in gbw[0]

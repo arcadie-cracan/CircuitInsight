@@ -28,8 +28,18 @@ with dA/dp a sparse constant pattern (times s for reactances), and the
 per-coefficient derivatives recovered through the same inverse
 Vandermonde the all-numeric solver uses. That reconstruction is
 hopeless in float64 -- at 18 integer points its condition number eats
-all 16 digits -- so the whole pass runs in mpmath at `dps` digits, the
-same reason the engine itself works in exact rationals.
+all 16 digits -- so the coefficient pass runs in exact rationals
+(python-flint), as the engine itself does, and the per-numeral pass in
+mpfr at `dps` digits or, self-checked, in float64 on complex circles.
+
+A transfer or a loop gain is a ratio of combinations of such
+determinants, A with columns replaced. By Cramer's rule each is det A
+times a small determinant of entries of A^-1, so one inverse per sample
+serves all of them. Where the solve divides out a common factor of
+numerator and denominator, a part of the circuit the output does not
+see or a factor held by matched values, the coefficient pass divides it
+out too, with each polynomial's derivative following its own roots, so
+it explains the coefficients on screen.
 """
 from __future__ import annotations
 
@@ -42,7 +52,9 @@ from ..engine.interp import _s_degree_bound, _vinv_rows
 from ..engine.mna import S, MnaError, MnaSystem
 
 __all__ = ["CoefficientStory", "NumeralStory", "explain_coefficients",
-           "explain_per_numeral", "explain_per_numeral_fast", "mono_key",
+           "explain_loop_coefficients", "explain_loop_per_numeral",
+           "explain_per_numeral_cancelled",
+           "explain_loop_per_numeral_fast", "explain_per_numeral", "explain_per_numeral_fast", "mono_key",
            "ratio_contributors", "ratio_lines"]
 
 
@@ -109,16 +121,6 @@ class CoefficientStory:
 def _to_mpf(x) -> mp.mpf:
     r = sp.Rational(x)
     return mp.mpf(int(r.p)) / mp.mpf(int(r.q))
-
-
-def _mp_matrix(M: sp.Matrix) -> mp.matrix:
-    out = mp.matrix(M.rows, M.cols)
-    for i in range(M.rows):
-        for j in range(M.cols):
-            e = M[i, j]
-            if e != 0:
-                out[i, j] = _to_mpf(e)
-    return out
 
 
 def ratio_contributors(stories, a, b, *, top: int = 8,
@@ -211,6 +213,228 @@ def explain_coefficients(system: MnaSystem, out: str, *, exclude=(),
     if out not in system.node_index:
         raise MnaError(f"output node {out!r} not found (or it is ground)")
     col = system.node_index[out]
+    z = sp.ImmutableMatrix(system.z)
+    return _explain_dets(system, [(1, ((col, z),))], [(1, ())],
+                         exclude=exclude, top=top, min_share=min_share,
+                         dps=dps, progress=progress)
+
+
+def explain_loop_coefficients(system: MnaSystem, probe: str, *,
+                              exclude=(), top: int = 24,
+                              min_share: float = 0.02, dps: int = 60,
+                              progress=None) -> list[CoefficientStory]:
+    """explain_coefficients for the Tian loop gain at `probe`.
+
+    T = -N/(D - N) is linear in four determinants of the probe system,
+    det A, two cofactors and a second-order minor, each a determinant of
+    A with one or two columns replaced by unit vectors
+    (loopgain.tian_linear). Each has its parameter derivatives from one
+    inverse per s-sample, as det A has, and the coefficients of the
+    numerator -N and the denominator D - N take the same integer
+    combination of them. The stories read like a transfer's: "num" is
+    the numerator of T, "den" its denominator."""
+    from .loopgain import tian_linear
+
+    num, den = tian_linear(system, probe)
+    return _explain_dets(system, num, den, exclude=exclude, top=top,
+                         min_share=min_share, dps=dps, progress=progress)
+
+
+def _rep_vectors(reps, subs, conv=None):
+    """The replacements of one determinant as [(column, vector)], the
+    vector either a row index for the unit vector e_row or a sparse
+    {row: (v0, v1)}, v(s) = v0 + s*v1, its numbers converted by `conv`
+    (mpmath by default)."""
+    conv = conv or _to_mpf
+    out = []
+    for c, v in reps:
+        if isinstance(v, int):
+            out.append((c, v))
+            continue
+        vec = {}
+        for i, e in enumerate(sp.Matrix(v).xreplace(subs)):
+            if e == 0:
+                continue
+            if e.free_symbols - {S}:
+                raise MnaError("a replaced column holds symbols: "
+                               f"{sorted(map(str, e.free_symbols))}")
+            e1 = sp.diff(e, S)
+            vec[i] = (conv(sp.Rational(e.xreplace({S: sp.Integer(0)}))),
+                      conv(sp.Rational(e1)))
+        out.append((c, vec))
+    return tuple(out)
+
+
+def _small_det(G, one=None):
+    """Determinant of a k x k list matrix, k small; `one` for k = 0.
+    Entries may be numbers or arrays of them."""
+    k = len(G)
+    if k == 0:
+        return mp.mpf(1) if one is None else one
+    if k == 1:
+        return G[0][0]
+    if k == 2:
+        return G[0][0] * G[1][1] - G[0][1] * G[1][0]
+    acc = 0
+    for j in range(k):
+        minor = [[G[a][b] for b in range(k) if b != j]
+                 for a in range(1, k)]
+        acc = acc + (-1) ** j * G[0][j] * _small_det(minor, one)
+    return acc
+
+
+def _cofactors(G, one=None):
+    """Cofactor matrix of a small list matrix: d det G = sum dG * cof."""
+    k = len(G)
+    return [[(-1) ** (i + j)
+             * _small_det([[G[a][b] for b in range(k) if b != j]
+                           for a in range(k) if a != i], one)
+             for j in range(k)] for i in range(k)]
+
+
+def _cramer_at(inv, n, det_a, pv, s, vecs, num, den, zero):
+    """num and den and their parameter derivatives at one sample, from
+    one inverse of A as a list of rows (the Cramer form of _sweep).
+    pv maps a parameter to its entries (i, j, d0, d1), dA/dp = d0 +
+    s*d1 at (i, j); vecs maps each replacement set to _rep_vectors."""
+    one = zero + 1
+    dvs = {p: [(i, j, d0 + s * d1) for (i, j, d0, d1) in entries]
+           for p, entries in pv.items()}
+    tr = {}
+    for p, lst in dvs.items():
+        t = zero
+        for i, j, d in lst:
+            t = t + d * inv[j][i]
+        tr[p] = t
+    cache = {}
+
+    def rep(reps):
+        xs = []
+        for _c, v in vecs[reps]:
+            if isinstance(v, int):
+                xs.append([inv[r][v] for r in range(n)])
+            else:
+                xs.append([sum((inv[r][i] * (v0 + s * v1)
+                                for i, (v0, v1) in v.items()), zero)
+                           for r in range(n)])
+        cols = [c for c, _v in vecs[reps]]
+        k = len(cols)
+        G = [[xs[j][cols[i]] for j in range(k)] for i in range(k)]
+        dg = _small_det(G, one)
+        cof = _cofactors(G, one)
+        dd = {}
+        for p, lst in dvs.items():
+            dsum = zero
+            for i in range(k):
+                row = inv[cols[i]]
+                for j in range(k):
+                    xj = xs[j]
+                    acc = zero
+                    for a, b, d in lst:
+                        acc = acc + row[a] * d * xj[b]
+                    dsum = dsum - acc * cof[i][j]
+            dd[p] = tr[p] * dg + dsum
+        return dg, dd
+
+    val, der = {}, {}
+    for part, spec in (("num", num), ("den", den)):
+        v = zero
+        dp = {p: zero for p in dvs}
+        for c, reps in spec:
+            if reps not in cache:
+                cache[reps] = rep(reps)
+            dg, dd = cache[reps]
+            v = v + c * dg
+            for p in dvs:
+                dp[p] = dp[p] + c * dd[p]
+        val[part] = det_a * v
+        der[part] = {p: det_a * dp[p] for p in dvs}
+    return val, der
+
+
+def _cramer_batch(inv, s_pts, dvs, vecs, num, den):
+    """_cramer_at over a batch of samples, inv shaped (m, L, n, n) and
+    the results RELATIVE to det A, which the caller carries as a sign
+    and a logarithm. dvs maps a parameter to [(i, j, dA_ij/dp)], each
+    value an (m, L) array."""
+    import numpy as np
+
+    one = np.ones(inv.shape[:2], dtype=complex)
+    tr = {}
+    for p, lst in dvs.items():
+        t = 0 * one
+        for i, j, d in lst:
+            t = t + d * inv[:, :, j, i]
+        tr[p] = t
+    cache = {}
+
+    def rep(reps):
+        xs = []
+        for _c, v in vecs[reps]:
+            if isinstance(v, int):
+                xs.append(inv[:, :, :, v])
+            else:
+                x = 0
+                for i, (v0, v1) in v.items():
+                    x = x + inv[:, :, :, i] * (v0 + v1 * s_pts)[None, :,
+                                                                 None]
+                xs.append(x)
+        cols = [c for c, _v in vecs[reps]]
+        k = len(cols)
+        G = [[xs[j][:, :, cols[i]] for j in range(k)] for i in range(k)]
+        dg = _small_det(G, one)
+        cof = _cofactors(G, one)
+        dd = {}
+        for p, lst in dvs.items():
+            dsum = 0 * one
+            for i in range(k):
+                for j in range(k):
+                    acc = 0 * one
+                    for a, b, d in lst:
+                        acc = acc + inv[:, :, cols[i], a] * d \
+                            * xs[j][:, :, b]
+                    dsum = dsum - acc * cof[i][j]
+            dd[p] = tr[p] * dg + dsum
+        return dg, dd
+
+    val, der = {}, {}
+    for part, spec in (("num", num), ("den", den)):
+        v = 0 * one
+        dp = {p: 0 * one for p in dvs}
+        for c, reps in spec:
+            if reps not in cache:
+                cache[reps] = rep(reps)
+            dg, dd = cache[reps]
+            v = v + c * dg
+            for p in dvs:
+                dp[p] = dp[p] + c * dd[p]
+        val[part], der[part] = v, dp
+    return val, der
+
+
+def _fq(x):
+    """An exact rational as a python-flint fmpq."""
+    import flint
+
+    r = sp.Rational(x)
+    return flint.fmpq(int(r.p), int(r.q))
+
+
+def _explain_dets(system: MnaSystem, num, den, *, exclude, top,
+                  min_share, dps, progress) -> list[CoefficientStory]:
+    """The coefficient stories of num/den, each an integer combination
+    [(coefficient, reps), ...] of determinants of A with the columns of
+    `reps` replaced; () is det A itself.
+
+    Exact throughout, in python-flint rationals: num, den and every
+    parameter derivative of them are sampled at integer s through one
+    exact inverse of A per point (_cramer_at) and interpolated, so every
+    coefficient is exact, the highest included. The common factor
+    g = gcd(num, den), which the solve divides out, is then divided out
+    here too (_reduce_common), so the coefficients explained are those of
+    the expression on screen. `dps` is not used: nothing is rounded."""
+    import flint
+
     subs = {system.symbols[n]: sp.Rational(repr(v))
             for n, v in system.values.items() if n in system.symbols}
     A_num = system.A.xreplace(subs)
@@ -225,48 +449,400 @@ def explain_coefficients(system: MnaSystem, out: str, *, exclude=(),
     by_name = {s_: n_ for n_, s_ in system.symbols.items()}
     excl = set(exclude)
     patterns: dict[str, list] = {}
-    with mp.workdps(dps):
-        for i in range(system.A.rows):
-            for j in range(system.A.cols):
-                e = system.A[i, j]
-                if e == 0 or getattr(e, "is_Number", False):
-                    continue
-                for sym in e.free_symbols - {S}:
-                    name = by_name.get(sym)
-                    if (name is None or name in excl
-                            or name not in system.values):
-                        continue
-                    d = sp.diff(e, sym).xreplace(subs)
-                    d1 = d.coeff(S)
-                    d0 = d - S * d1
-                    patterns.setdefault(name, []).append(
-                        (i, j, _to_mpf(d0), _to_mpf(d1)))
-
-        P0 = _mp_matrix(A_num.xreplace({S: sp.Integer(0)}))
-        P1 = _mp_matrix(A_num.diff(S))
-        Ak = A_num.copy()
-        Ak[:, col] = system.z
-        K0 = _mp_matrix(Ak.xreplace({S: sp.Integer(0)}))
-        K1 = _mp_matrix(Ak.diff(S))
-
-        L = _s_degree_bound(A_num) + 1
-        for base in (0, L, 7 * L):          # shift past any singular sample
-            pts = list(range(base + 1, base + L + 1))
-            try:
-                stories = _sweep(pts, P0, P1, K0, K1, col, patterns,
-                                 system.values, top, min_share,
-                                 progress=progress)
-                break
-            except ZeroDivisionError:
+    for i in range(system.A.rows):
+        for j in range(system.A.cols):
+            e = system.A[i, j]
+            if e == 0 or getattr(e, "is_Number", False):
                 continue
-        else:
-            raise MnaError("explain_coefficients: singular sample matrices")
+            for sym in e.free_symbols - {S}:
+                name = by_name.get(sym)
+                if (name is None or name in excl
+                        or name not in system.values):
+                    continue
+                d = sp.diff(e, sym).xreplace(subs)
+                d1 = d.coeff(S)
+                d0 = d - S * d1
+                patterns.setdefault(name, []).append(
+                    (i, j, _fq(d0), _fq(d1)))
+
+    n = A_num.rows
+    A0s = A_num.xreplace({S: sp.Integer(0)})
+    A1s = A_num.diff(S)
+    A0 = flint.fmpq_mat(n, n, [_fq(A0s[i, j]) for i in range(n)
+                               for j in range(n)])
+    A1 = flint.fmpq_mat(n, n, [_fq(A1s[i, j]) for i in range(n)
+                               for j in range(n)])
+    vecs = {r: _rep_vectors(r, subs, _fq)
+            for _c, r in list(num) + list(den)}
+    zero = flint.fmpq(0)
+    pnames = list(patterns)
+    L = _s_degree_bound(A_num) + 1
+    pn, pd, dn, dd = _exact_polys(A0, A1, patterns, vecs, num, den, L,
+                                  progress)
+    if pn == 0 or pd == 0:
+        raise MnaError("explain_coefficients: zero transfer function")
+    rn, rdn = _reduce_common(pn, pd, dn)
+    rd, rdd = _reduce_common(pd, pn, dd)
+
+    cmax = max(abs(c) for P_ in (rn, rd) for c in P_.coeffs())
+    raw = []                                 # (part, k, c, {p: share})
+    for part, P_, D_ in (("num", rn, rdn), ("den", rd, rdd)):
+        for k, c in enumerate(P_.coeffs()):
+            if c == 0:
+                continue
+            sh = {}
+            for p in pnames:
+                dpk = D_[p].coeffs()
+                dc = dpk[k] if k < len(dpk) else zero
+                sh[p] = _fq(repr(system.values[p])) * dc / c
+            raw.append((part, k, c, sh))
+    # A parameter with the same share in every coefficient of both
+    # polynomials multiplies num and den alike and leaves T unchanged:
+    # the scale of a cancelled factor (monic here, so its leading
+    # coefficient stays behind) or a constant common factor the
+    # polynomial gcd cannot see. Its share says nothing and is dropped.
+    common = _common_shares([sh for _pt, _k, _c, sh in raw])
+    stories = []
+    for part, k, c, sh in raw:
+        shares = [(p, float(v)) for p, v in sh.items()
+                  if p not in common and abs(float(v)) >= min_share]
+        shares.sort(key=lambda t: -abs(t[1]))
+        stories.append(CoefficientStory(
+            part=part, k=k, value=float(c / cmax),
+            contributors=shares[:top]))
+    return stories
+
+
+def _reduce_common(P, Q, dP):
+    """P with the common factor g = gcd(P, Q) divided out, and the
+    parameter derivatives of the quotient, all exact (fmpq_poly).
+
+    As a parameter moves, P = g_P * P' with g_P the factor whose roots
+    continue those of g, monic like g. Differentiating,
+    dP = dg_P * P' + g * dP', so dg_P = dP / P' mod g, the unique
+    polynomial of degree below deg g, and dP' = (dP - P' dg_P) / g is
+    an exact division. The same holds whether g is structural, a part of
+    the circuit the output does not see, or held by matched values that
+    the parameter breaks: each polynomial follows its own roots. A root
+    of g that is also a root of P' leaves dP / P' undefined mod g; that
+    is reported as an error, not guessed."""
+    g = P.gcd(Q)
+    if g.degree() <= 0:
+        return P, dP
+    P1, r = divmod(P, g)
+    assert r == 0
+    return P1, _reduce_by(P1, g, dP)
+
+
+def _reduce_by(P1, g, dP):
+    """The derivatives of P1 = P / g, given dP: dg = dP / P1 mod g, of
+    degree below deg g, so g's leading coefficient is held, and
+    dP1 = (dP - P1 dg) / g, an exact division (_reduce_common)."""
+    import flint
+
+    if g.degree() <= 0:
+        c = g.coeffs()[0]
+        return {p: d * flint.fmpq_poly([1 / c]) for p, d in dP.items()}
+    h, u, _v = (P1 % g).xgcd(g)
+    if h.degree() > 0:
+        raise MnaError("explain: a root of the cancelled factor is a "
+                       "multiple root of the polynomial; its shares are "
+                       "not defined")
+    inv = u * flint.fmpq_poly([1 / h.coeffs()[0]])
+    out = {}
+    for p, d in dP.items():
+        dg = (d * inv) % g
+        q, r = divmod(d - P1 * dg, g)
+        assert r == 0, "the division by the common factor is exact"
+        out[p] = q
+    return out
+
+
+def _exact_polys(A0, A1, patterns, vecs, num, den, L, progress=None):
+    """num, den and their derivative per parameter as exact polynomials
+    in s (fmpq_poly), from one exact inverse of A = A0 + s*A1 at each of
+    L integer points (_cramer_at) and one matrix solve that
+    interpolates every sequence at once. Returns (pn, pd, dn, dd), the
+    last two {parameter: polynomial}."""
+    import flint
+
+    n = A0.nrows()
+    zero = flint.fmpq(0)
+    pnames = list(patterns)
+    for base in (0, L, 7 * L):              # shift past a singular sample
+        pts = list(range(base + 1, base + L + 1))
+        cols = []                           # per point: num, den, d/dp ...
+        try:
+            for js, s in enumerate(pts):
+                if progress is not None:
+                    progress(js, L)
+                M = A0 + A1 * s
+                dA = M.det()
+                if dA == 0:
+                    raise ZeroDivisionError
+                inv = M.inv().tolist()
+                val, der = _cramer_at(inv, n, dA, patterns, flint.fmpq(s),
+                                      vecs, num, den, zero)
+                cols.append([val["num"], val["den"]]
+                            + [der["num"][p] for p in pnames]
+                            + [der["den"][p] for p in pnames])
+            break
+        except ZeroDivisionError:
+            continue
+    else:
+        raise MnaError("explain: singular sample matrices")
+    V = flint.fmpq_mat(L, L, [flint.fmpq(s) ** k for s in pts
+                              for k in range(L)])
+    m = 2 + 2 * len(pnames)
+    Y = flint.fmpq_mat(L, m, [cols[i][c] for i in range(L)
+                              for c in range(m)])
+    C = V.solve(Y)
+    polys = [flint.fmpq_poly([C[k, c] for k in range(L)]) for c in range(m)]
+    return (polys[0], polys[1],
+            dict(zip(pnames, polys[2:2 + len(pnames)])),
+            dict(zip(pnames, polys[2 + len(pnames):])))
+
+
+def transfer_spec(system: MnaSystem, out: str):
+    """The transfer to `out` as the (num, den) determinant combinations
+    the explanations take: det A with the output column replaced by the
+    source vector, over det A."""
+    if out not in system.node_index:
+        raise MnaError(f"output node {out!r} not found (or it is ground)")
+    z = sp.ImmutableMatrix(system.z)
+    return [(1, ((system.node_index[out], z),))], [(1, ())]
+
+
+def _common_shares(raw):
+    """The parameters whose share is the same in every coefficient of
+    both polynomials: they multiply num and den alike and leave the
+    ratio unchanged (_explain_dets). raw holds one {parameter: share}
+    per coefficient."""
+    if not raw:
+        return set()
+    names = set().union(*raw)
+    return {p for p in names if len({sh.get(p, 0) for sh in raw}) == 1}
+
+
+def explain_per_numeral_cancelled(system: MnaSystem, num, den, keep,
+                                  expr, *, top: int = 8,
+                                  min_share: float = 0.02,
+                                  max_grid: int | None = None,
+                                  progress=None) -> list[NumeralStory]:
+    """Per-numeral attribution of the solved hybrid expression `expr`,
+    exact, with the common factor of num and den divided out.
+
+    num and den are integer combinations of replaced-column determinants
+    (explain_loop_coefficients, explain_coefficients), and `expr` their
+    ratio as the solve returned it, a common factor G of numerator and
+    denominator divided out. At each point of the kept symbols' integer
+    grid, num, den and their parameter derivatives are exact polynomials
+    in s (_exact_polys); G at that point is num over the numerator of
+    `expr`, so the numerals reconstructed are exactly the ones `expr`
+    displays, and the derivatives are carried through the division with
+    G's leading coefficient held (_reduce_by). The kept axes are then
+    interpolated exactly. One exact pass over the grid: max_grid bounds
+    the number of grid points, an error past it."""
+    import itertools
+
+    import flint
+    import numpy as np
+
+    from ..engine.mna import hybrid_split
+
+    subs, kept = hybrid_split(system, list(keep))
+    if not kept:
+        raise MnaError("per-numeral attribution needs a symbolic keep set")
+    rec = [n for n in kept if n in system.reciprocal]
+    if rec:
+        raise MnaError(f"kept resistances (1/r stamps) not supported "
+                       f"yet: {rec}")
+    ksyms = [system.symbols[n] for n in kept]
+    A = system.A.xreplace(subs)
+    free = set(A.free_symbols) - {S} - set(ksyms)
+    if free:
+        raise MnaError("explain_per_numeral_cancelled needs numeric "
+                       f"values; missing {sorted(map(str, free))}")
+    degs = [max(1, int(system.stamp_counts.get(n, 1))) for n in kept]
+    n_grid = 1
+    for d in degs:
+        n_grid *= d + 1
+    if max_grid is not None and n_grid > max_grid:
+        raise MnaError(f"the exact per-numeral pass needs {n_grid} grid "
+                       f"points, over the limit of {max_grid}: keep fewer "
+                       f"symbols")
+    L = _s_degree_bound(A) + 1
+    n = A.rows
+
+    def terms(e):
+        """[(fmpq coefficient, exponents over the kept)] of e."""
+        if e == 0:
+            return []
+        p = sp.Poly(sp.expand(e), *ksyms, domain="QQ")
+        return [(_fq(c), tuple(int(x) for x in ex)) for ex, c in p.terms()]
+
+    adesc = []
+    for i in range(n):
+        for j in range(n):
+            e = A[i, j]
+            if e == 0:
+                continue
+            e1 = e.coeff(S)
+            adesc.append((i, j, terms(sp.expand(e - S * e1)), terms(e1)))
+    by_name = {s_: n_ for n_, s_ in system.symbols.items()}
+    kept_set = set(kept)
+    pdesc: dict[str, list] = {}
+    for i in range(system.A.rows):
+        for j in range(system.A.cols):
+            e = system.A[i, j]
+            if e == 0 or getattr(e, "is_Number", False):
+                continue
+            for sym in e.free_symbols - {S}:
+                name = by_name.get(sym)
+                if (name is None or name in kept_set
+                        or name not in system.values):
+                    continue
+                d = sp.diff(e, sym).xreplace(subs)
+                d1 = d.coeff(S)
+                pdesc.setdefault(name, []).append(
+                    (i, j, terms(sp.expand(d - S * d1)), terms(d1)))
+    pnames = list(pdesc)
+    vecs = {r: _rep_vectors(r, subs, _fq)
+            for _c, r in list(num) + list(den)}
+    num_e, den_e = sp.fraction(sp.together(expr))
+    expr_poly = {part: sp.Poly(sp.expand(e), *ksyms, S, domain="QQ")
+                 for part, e in (("num", num_e), ("den", den_e))}
+
+    axes_pts = [list(range(1, d + 2)) for d in degs]
+    shape_k = tuple(d + 1 for d in degs)
+    zero = flint.fmpq(0)
+    vals = {part: np.empty(shape_k + (L,), dtype=object)
+            for part in ("num", "den")}
+    ders = {part: {p: np.empty(shape_k + (L,), dtype=object)
+                   for p in pnames} for part in ("num", "den")}
+    for done, kidx in enumerate(itertools.product(
+            *[range(d + 1) for d in degs])):
+        kv = [axes_pts[a][kidx[a]] for a in range(len(degs))]
+
+        def ev(tl):
+            acc = zero
+            for c, ex in tl:
+                m = c
+                for x, e in zip(kv, ex):
+                    if e:
+                        m = m * x ** e
+                acc = acc + m
+            return acc
+
+        A0 = flint.fmpq_mat(n, n)
+        A1 = flint.fmpq_mat(n, n)
+        for (i, j, t0, t1) in adesc:
+            if t0:
+                A0[i, j] = ev(t0)
+            if t1:
+                A1[i, j] = ev(t1)
+        pv = {p: [(i, j, ev(t0), ev(t1)) for (i, j, t0, t1) in ents]
+              for p, ents in pdesc.items()}
+        pn, pd, dn, dd = _exact_polys(A0, A1, pv, vecs, num, den, L)
+        point = dict(zip(ksyms, kv))
+        shown = {}
+        for part in ("num", "den"):
+            e = expr_poly[part].as_expr().xreplace(point)
+            cs = sp.Poly(e, S).all_coeffs()[::-1] if e != 0 else [0]
+            shown[part] = flint.fmpq_poly([_fq(c) for c in cs])
+        G, r = divmod(pn, shown["num"])
+        G2, r2 = divmod(pd, shown["den"])
+        # the expression's numerator and denominator may carry
+        # different constants: the factors need only be proportional
+        if (r != 0 or r2 != 0 or G == 0 or G2 == 0
+                or G * G2.coeffs()[-1] != G2 * G.coeffs()[-1]):
+            raise MnaError("the solved expression is not the ratio of "
+                           "these determinants with a common factor "
+                           "divided out")
+        for part, P1, Gp, dP in (("num", shown["num"], G, dn),
+                                 ("den", shown["den"], G2, dd)):
+            dP1 = _reduce_by(P1, Gp, dP)
+            cs = P1.coeffs()
+            for k in range(L):
+                vals[part][kidx + (k,)] = cs[k] if k < len(cs) else zero
+            for p in pnames:
+                dc = dP1[p].coeffs()
+                for k in range(L):
+                    ders[part][p][kidx + (k,)] = (dc[k] if k < len(dc)
+                                                  else zero)
+        if progress is not None:
+            progress(done + 1, n_grid)
+
+    rows = [np.array([[_fq(sp.Rational(int(q.numerator),
+                                       int(q.denominator)))
+                        for q in row] for row in
+                      _vinv_rows([sp.Rational(v) for v in pts])],
+                     dtype=object) for pts in axes_pts]
+
+    def recon(t):
+        cur = t
+        for ax, R in enumerate(rows):
+            cur = np.moveaxis(np.tensordot(R, cur, axes=([1], [ax])), 0, ax)
+        return cur
+
+    C = {part: recon(vals[part]) for part in ("num", "den")}
+    DC = {part: {p: recon(ders[part][p]) for p in pnames}
+          for part in ("num", "den")}
+    raw = []
+    for part in ("num", "den"):
+        for idx in np.ndindex(*C[part].shape):
+            v = C[part][idx]
+            if v == 0:
+                continue
+            sh = {p: _fq(repr(system.values[p])) * DC[part][p][idx] / v
+                  for p in pnames}
+            raw.append((part, idx, v, sh))
+    common = _common_shares([sh for *_x, sh in raw])
+    scale = max(abs(v) for _p, _i, v, _s in raw)
+    stories = []
+    for part, idx, v, sh in raw:
+        contr = [(p, float(x)) for p, x in sh.items()
+                 if p not in common and abs(float(x)) >= min_share]
+        contr.sort(key=lambda t: -abs(t[1]))
+        stories.append(NumeralStory(
+            part=part, k=int(idx[-1]),
+            mono=mono_key({kept[i]: idx[i] for i in range(len(kept))}),
+            value=float(v / scale), contributors=contr[:top]))
     return stories
 
 
 def explain_per_numeral(system: MnaSystem, out: str, keep, *,
                         top: int = 8, min_share: float = 0.02,
                         dps: int = 60, progress=None) -> list[NumeralStory]:
+    """Every collapsed numeral of the hybrid transfer to `out`, with
+    its contributors (_per_numeral_exact)."""
+    if out not in system.node_index:
+        raise MnaError(f"output node {out!r} not found (or it is ground)")
+    col = system.node_index[out]
+    z = sp.ImmutableMatrix(system.z)
+    return _per_numeral_exact(system, [(1, ((col, z),))], [(1, ())], keep,
+                              top=top, min_share=min_share, dps=dps,
+                              progress=progress)
+
+
+def explain_loop_per_numeral(system: MnaSystem, probe: str, keep, *,
+                             top: int = 8, min_share: float = 0.02,
+                             dps: int = 60,
+                             progress=None) -> list[NumeralStory]:
+    """explain_per_numeral for the Tian loop gain at `probe`: the
+    numerals of the numerator and denominator of T = -N/(D - N)."""
+    from .loopgain import tian_linear
+
+    num, den = tian_linear(system, probe)
+    return _per_numeral_exact(system, num, den, keep, top=top,
+                              min_share=min_share, dps=dps,
+                              progress=progress)
+
+
+def _per_numeral_exact(system: MnaSystem, num, den, keep, *,
+                       top: int = 8, min_share: float = 0.02,
+                       dps: int = 60,
+                       progress=None) -> list[NumeralStory]:
     """Attribution of EVERY collapsed numeral of the hybrid expression:
     the coefficient n_{k,m} of s^k · monomial_m(kept letters), with the
     parameters that carry it.
@@ -287,9 +863,6 @@ def explain_per_numeral(system: MnaSystem, out: str, keep, *,
 
     from ..engine.mna import hybrid_split
 
-    if out not in system.node_index:
-        raise MnaError(f"output node {out!r} not found (or it is ground)")
-    col = system.node_index[out]
     subs, kept = hybrid_split(system, list(keep))
     if not kept:
         raise MnaError("per-numeral attribution needs a symbolic keep set")
@@ -303,8 +876,6 @@ def explain_per_numeral(system: MnaSystem, out: str, keep, *,
     if free:
         raise MnaError("explain_per_numeral needs numeric values; "
                        f"missing {sorted(map(str, free))}")
-    Ak = A.copy()
-    Ak[:, col] = system.z
 
     degs = [max(1, int(system.stamp_counts.get(n, 1))) for n in kept]
     L = _s_degree_bound(A) + 1
@@ -345,7 +916,6 @@ def explain_per_numeral(system: MnaSystem, out: str, keep, *,
             return out
 
         adesc = desc(A)
-        kdesc = desc(Ak)
 
         patterns: dict[str, list] = {}
         for i in range(system.A.rows):
@@ -363,6 +933,12 @@ def explain_per_numeral(system: MnaSystem, out: str, keep, *,
                     d0 = sp.expand(d - S * d1)
                     patterns.setdefault(name, []).append(
                         (i, j, _g_terms(d0, ksyms), _g_terms(d1, ksyms)))
+
+        def mpfr_of(r):
+            return gmpy2.mpfr(gmpy2.mpq(int(r.p), int(r.q)))
+
+        vecs = {r: _rep_vectors(r, subs, mpfr_of)
+                for _c, r in list(num) + list(den)}
 
         axes_pts = [list(range(1, d + 2)) for d in degs]
         shape_k = tuple(d + 1 for d in degs)
@@ -404,29 +980,19 @@ def explain_per_numeral(system: MnaSystem, out: str, keep, *,
                         return M0, M1
 
                     A0, A1 = build(adesc)
-                    K0, K1 = build(kdesc)
                     pv = {p: [(i, j, ev(t0), ev(t1))
                               for (i, j, t0, t1) in entries]
                           for p, entries in patterns.items()}
                     for js, sv in enumerate(s_pts):
                         MA = [[A0[r][c2] + sv * A1[r][c2]
                                for c2 in range(n)] for r in range(n)]
-                        MK = [[K0[r][c2] + sv * K1[r][c2]
-                               for c2 in range(n)] for r in range(n)]
                         dA, Ainv = _gj_det_inv(MA, n, g0)
-                        dK, Kinv = _gj_det_inv(MK, n, g0)
-                        T["den"][kidx + (js,)] = dA
-                        T["num"][kidx + (js,)] = dK
-                        for p, entries in pv.items():
-                            trA = g0
-                            trK = g0
-                            for (i, j, d0v, d1v) in entries:
-                                dv = d0v + sv * d1v
-                                trA = trA + dv * Ainv[j][i]
-                                if j != col:
-                                    trK = trK + dv * Kinv[j][i]
-                            D["den"][p][kidx + (js,)] = dA * trA
-                            D["num"][p][kidx + (js,)] = dK * trK
+                        val, der = _cramer_at(Ainv, n, dA, pv, sv, vecs,
+                                              num, den, g0)
+                        for part in ("num", "den"):
+                            T[part][kidx + (js,)] = val[part]
+                            for p in patterns:
+                                D[part][p][kidx + (js,)] = der[part][p]
                     done += 1
                     if progress is not None:
                         progress(done, n_grid)
@@ -543,83 +1109,40 @@ def _gj_det_inv(M, n, zero):
     return det, [row[n:] for row in M]
 
 
-def _sweep(pts, P0, P1, K0, K1, col, patterns, values, top, min_share,
-           progress=None):
-    L = len(pts)
-    dvals, nvals = [], []
-    dder = {p: [] for p in patterns}
-    nder = {p: [] for p in patterns}
-    for js, s in enumerate(pts):
-        if progress is not None:
-            progress(js, L)
-        Aj = P0 + s * P1
-        Kj = K0 + s * K1
-        dA, dK = mp.det(Aj), mp.det(Kj)
-        if dA == 0 or dK == 0:
-            raise ZeroDivisionError
-        Ainv = Aj ** -1
-        Kinv = Kj ** -1
-        dvals.append(dA)
-        nvals.append(dK)
-        for p, entries in patterns.items():
-            trA = mp.mpf(0)
-            trK = mp.mpf(0)
-            for (i, j, d0, d1) in entries:
-                d = d0 + s * d1
-                trA += d * Ainv[j, i]
-                if j != col:                 # z replaced that column in Ak
-                    trK += d * Kinv[j, i]
-            dder[p].append(dA * trA)
-            nder[p].append(dK * trK)
-
-    rows = [[_to_mpf(sp.Rational(int(q.numerator), int(q.denominator)))
-             for q in row]
-            for row in _vinv_rows([sp.Rational(v) for v in pts])]
-
-    def coeffs(vals):
-        return [sum(rows[k][i] * vals[i] for i in range(L))
-                for k in range(L)]
-
-    d_c, n_c = coeffs(dvals), coeffs(nvals)
-    cmax = max(abs(c) for c in d_c + n_c)
-    if cmax == 0:
-        raise MnaError("explain_coefficients: zero transfer function")
-
-    # per-coefficient trust: the reconstruction sums terms of magnitude
-    # |rows[k][i]*vals[i]|; a coefficient smaller than that magnitude
-    # times the working roundoff is cancellation noise, not a value.
-    # High-order coefficients of a deep polynomial (products of many
-    # tiny caps) legitimately fall below it -- they are simply not
-    # explainable at this dps, and are skipped rather than misreported.
-    eps = mp.mpf(10) ** (12 - mp.mp.dps)     # ~12 digits lost in det/inv
-
-    def trust(vals, k):
-        return eps * sum(abs(rows[k][i] * vals[i]) for i in range(L))
-
-    stories = []
-    for part, base, vals_, ders in (("num", n_c, nvals, nder),
-                                    ("den", d_c, dvals, dder)):
-        for k in range(L):
-            c = base[k]
-            if abs(c) <= 10 ** 4 * trust(vals_, k):
-                continue
-            shares = []
-            for p in patterns:
-                dc_k = sum(rows[k][i] * ders[p][i] for i in range(L))
-                share = float(_to_mpf(repr(values[p])) * dc_k / c)
-                if abs(share) >= min_share:
-                    shares.append((p, share))
-            shares.sort(key=lambda t: -abs(t[1]))
-            stories.append(CoefficientStory(
-                part=part, k=k, value=float(c / cmax),
-                contributors=shares[:top]))
-    return stories
-
-
 def explain_per_numeral_fast(system: MnaSystem, out: str, keep, expr,
                              *, top: int = 8, min_share: float = 0.02,
                              rel_tol: float = 1e-2,
                              progress=None) -> list[NumeralStory]:
+    """The float64 deep pass for the hybrid transfer to `out`, whose
+    solved expression is `expr` (_per_numeral_fast)."""
+    if out not in system.node_index:
+        raise MnaError(f"output node {out!r} not found (or it is ground)")
+    col = system.node_index[out]
+    z = sp.ImmutableMatrix(system.z)
+    return _per_numeral_fast(system, [(1, ((col, z),))], [(1, ())], keep,
+                             expr, top=top, min_share=min_share,
+                             rel_tol=rel_tol, progress=progress)
+
+
+def explain_loop_per_numeral_fast(system: MnaSystem, probe: str, keep,
+                                  expr, *, top: int = 8,
+                                  min_share: float = 0.02,
+                                  rel_tol: float = 1e-2,
+                                  progress=None) -> list[NumeralStory]:
+    """The float64 deep pass for the Tian loop gain at `probe`, whose
+    solved hybrid expression is `expr`."""
+    from .loopgain import tian_linear
+
+    num, den = tian_linear(system, probe)
+    return _per_numeral_fast(system, num, den, keep, expr, top=top,
+                             min_share=min_share, rel_tol=rel_tol,
+                             progress=progress)
+
+
+def _per_numeral_fast(system: MnaSystem, num, den, keep, expr, *,
+                      top: int = 8, min_share: float = 0.02,
+                      rel_tol: float = 1e-2,
+                      progress=None) -> list[NumeralStory]:
     """The float64 deep pass: same stories as explain_per_numeral at a
     measured ~20x (fc 5-keep: 108.6 s exact vs 5.5 s), imprecise but
     self-validating.
@@ -647,9 +1170,6 @@ def explain_per_numeral_fast(system: MnaSystem, out: str, keep, expr,
 
     from ..engine.mna import hybrid_split
 
-    if out not in system.node_index:
-        raise MnaError(f"output node {out!r} not found (or it is ground)")
-    col = system.node_index[out]
     subs, kept = hybrid_split(system, list(keep))
     if not kept:
         raise MnaError("per-numeral attribution needs a symbolic keep set")
@@ -663,8 +1183,8 @@ def explain_per_numeral_fast(system: MnaSystem, out: str, keep, expr,
     if free:
         raise MnaError("explain_per_numeral_fast needs numeric values; "
                        f"missing {sorted(map(str, free))}")
-    Ak = A.copy()
-    Ak[:, col] = system.z
+    vecs = {r: _rep_vectors(r, subs, float)
+            for _c, r in list(num) + list(den)}
 
     degs = [max(1, int(system.stamp_counts.get(n, 1))) for n in kept]
     L = _s_degree_bound(A) + 1
@@ -715,7 +1235,6 @@ def explain_per_numeral_fast(system: MnaSystem, out: str, keep, expr,
             return o
 
         adesc = desc(A)
-        kdesc = desc(Ak)
         patterns: dict[str, list] = {}
         for i in range(system.A.rows):
             for j in range(system.A.cols):
@@ -793,8 +1312,9 @@ def explain_per_numeral_fast(system: MnaSystem, out: str, keep, expr,
         """One full grid sweep at one circle radius. Returns (C, DC) or
         None when a sample circle hits a singularity."""
         s_pts = radius * np.exp(2j * np.pi * np.arange(L) / L)
-        SGv = {p: np.empty((G, L), dtype=complex) for p in ("num", "den")}
-        LDv = {p: np.empty((G, L)) for p in ("num", "den")}
+        SGv = np.empty((G, L), dtype=complex)
+        LDv = np.empty((G, L))
+        VAL = {p: np.empty((G, L), dtype=complex) for p in ("num", "den")}
         TR = {part: {p: np.empty((G, L), dtype=complex) for p in pnames}
               for part in ("num", "den")}
         for lo in range(0, G, CH):
@@ -813,32 +1333,26 @@ def explain_per_numeral_fast(system: MnaSystem, out: str, keep, expr,
                 return M0, M1
 
             A0c, A1c = build(adesc)
-            K0c, K1c = build(kdesc)
             MA = (A0c[:, None] + s_pts[None, :, None, None]
                   * A1c[:, None]).reshape(m * L, n, n)
-            MK = (K0c[:, None] + s_pts[None, :, None, None]
-                  * K1c[:, None]).reshape(m * L, n, n)
             sgA, ldA, Ainv = eq_det_inv(MA)
-            sgK, ldK, Kinv = eq_det_inv(MK)
-            if not (np.isfinite(ldA).all() and np.isfinite(ldK).all()):
+            if not np.isfinite(ldA).all():
                 return None
-            SGv["den"][lo:hi] = sgA.reshape(m, L)
-            LDv["den"][lo:hi] = ldA.reshape(m, L)
-            SGv["num"][lo:hi] = sgK.reshape(m, L)
-            LDv["num"][lo:hi] = ldK.reshape(m, L)
+            SGv[lo:hi] = sgA.reshape(m, L)
+            LDv[lo:hi] = ldA.reshape(m, L)
             Ainv = Ainv.reshape(m, L, n, n)
-            Kinv = Kinv.reshape(m, L, n, n)
-            for p in pnames:
-                trA = np.zeros((m, L), dtype=complex)
-                trK = np.zeros((m, L), dtype=complex)
-                for (i, j, t0, t1) in patterns[p]:
-                    dv = (ev_chunk(t0, kvc)[:, None]
-                          + s_pts[None, :] * ev_chunk(t1, kvc)[:, None])
-                    trA += dv * Ainv[:, :, j, i]
-                    if j != col:
-                        trK += dv * Kinv[:, :, j, i]
-                TR["den"][p][lo:hi] = trA
-                TR["num"][p][lo:hi] = trK
+            # every determinant of the combination is det A times a
+            # small determinant of entries of A^-1 (_cramer_batch), so
+            # they share det A's sign-and-logarithm scale
+            dvs = {p: [(i, j, ev_chunk(t0, kvc)[:, None]
+                        + s_pts[None, :] * ev_chunk(t1, kvc)[:, None])
+                       for (i, j, t0, t1) in patterns[p]]
+                   for p in pnames}
+            val, der = _cramer_batch(Ainv, s_pts, dvs, vecs, num, den)
+            for part in ("num", "den"):
+                VAL[part][lo:hi] = val[part]
+                for p in pnames:
+                    TR[part][p][lo:hi] = der[part][p]
             if progress is not None:
                 progress(pass_ix * G + hi, n_pass * G)
 
@@ -862,10 +1376,9 @@ def explain_per_numeral_fast(system: MnaSystem, out: str, keep, expr,
 
         C = {}
         DC = {}
+        det = SGv * np.exp(LDv - LDv.mean())
         for part in ("num", "den"):
-            c0 = LDv[part].mean()
-            det = SGv[part] * np.exp(LDv[part] - c0)
-            C[part] = recon(det)
+            C[part] = recon(det * VAL[part])
             DC[part] = {p: recon(det * TR[part][p]) for p in pnames}
         return C, DC
 

@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import sympy as sp
 
-from ..engine.mna import MnaError, S, build_mna
+from ..engine.mna import MnaError, S, build_mna, numeric_A
 
 __all__ = ["RemovalCandidate", "RemovalReport", "scan_removals"]
 
@@ -122,11 +122,7 @@ def scan_removals(primitives, ground, inp: str, out: str, *,
         from .loopgain import NumericTian
 
         tian = NumericTian(system, loop_probe)
-    subs = {system.symbols[n]: sp.Float(v)
-            for n, v in system.values.items() if n in system.symbols}
-    A = system.A.xreplace(subs)
-    if set(A.free_symbols) - {S}:
-        raise MnaError("removal scan needs numeric values")
+    A = numeric_A(system, "removal scan")
     if tian is None and out not in system.node_index:
         raise MnaError(f"output node {out!r} not found (or it is ground)")
     if freqs is None:
@@ -185,7 +181,7 @@ def scan_removals(primitives, ground, inp: str, out: str, *,
                     for j in tian.rows:
                         rd[tag, j] = x[j] + g * Zb[j]
                 Tp = tian.combine(rd["v", tian.ib], rd["v", tian.p],
-                                  rd["i", tian.ib], rd["i", tian.q])
+                                  rd["i", tian.ib], rd["i", tian.c])
                 r = Tp / v_out - 1.0
                 row[i] = r
             else:

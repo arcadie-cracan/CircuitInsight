@@ -3,13 +3,37 @@ and WHICH element moves them (L-D surface over analysis.marginledger)."""
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
-    QAbstractItemView, QLabel, QMenu, QPushButton, QSplitter,
-    QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem,
-    QVBoxLayout, QWidget)
+    QAbstractItemView, QGridLayout, QHBoxLayout, QLabel, QMenu,
+    QPlainTextEdit,
+    QPushButton, QSizePolicy, QSplitter, QTableWidget, QTableWidgetItem,
+    QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ...analysis.marginledger import rebias_exponent
+from .. import theme as _theme
 from .. import view
+
+#: element rows shown before the filter is used: the strongest handles
+MS_TOP = 14
+
+
+class _SortItem(QTreeWidgetItem):
+    """A tree row that sorts its dPM and dGM columns by magnitude, the
+    strongest handle first in descending order, and the rest as text."""
+
+    NUMERIC = (3, 4)
+
+    def __lt__(self, other):
+        col = self.treeWidget().sortColumn() if self.treeWidget() else 0
+        if col in self.NUMERIC:
+            def key(it):
+                try:
+                    return abs(float(it.text(col)))
+                except ValueError:
+                    return -1.0
+            return key(self) < key(other)
+        return self.text(col).lower() < other.text(col).lower()
 
 
 class MarginsBenchMixin:
@@ -21,9 +45,9 @@ class MarginsBenchMixin:
         # tab visibility); the page keeps the readout itself
         tb = self.toolbar
         self._ml_sep_act = tb.addSeparator()
-        self.ledger_btn = QPushButton("Compute margin ledger")
+        self.ledger_btn = QPushButton("Explain the margins")
         self.ledger_btn.setToolTip(
-            "Attribute PM and GM exactly: each singularity's share of\n"
+            "The margin ledger. Attribute PM and GM exactly: each singularity's share of\n"
             "the phase at the unity crossing and of the gain at the\n"
             "critical-phase crossing (the shares SUM to the measured\n"
             "response -- the certificate), plus dPM/dGM per percent for\n"
@@ -66,9 +90,43 @@ class MarginsBenchMixin:
         for a in (self._ml_sep_act, self._ml_btn_act, self._ml_cmp_act,
                   self._ml_whatif_act, self._ml_cplx_act):
             a.setVisible(False)
-        self._ml_head = QLabel("")
-        self._ml_head.setWordWrap(True)
-        v.addWidget(self._ml_head)
+        # the margin CARD: the figures a designer reads first as label
+        # and value pairs, the certificate's verdict as one badge, the
+        # warnings below it one line each, and the stability conditions
+        # of a symbolic loop gain in a section of their own, closed by
+        # default. One wrapped label once held all of them, was clipped
+        # at both ends and took the room the equation needs.
+        self._ml_card = QWidget()
+        self._ml_card_grid = QGridLayout(self._ml_card)
+        self._ml_card_grid.setContentsMargins(0, 0, 0, 0)
+        self._ml_card_grid.setHorizontalSpacing(14)
+        self._ml_card_grid.setVerticalSpacing(2)
+        self._ml_card.setSizePolicy(QSizePolicy.Preferred,
+                                    QSizePolicy.Maximum)
+        # the card FOLDS to one line, the verdict and the margins, and
+        # gives its room to the equation; the fold is the user's and
+        # survives the next ledger
+        self._ml_card_btn = QToolButton()
+        self._ml_card_btn.setCheckable(True)
+        self._ml_card_btn.setChecked(True)
+        self._ml_card_btn.setAutoRaise(True)
+        self._ml_card_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self._ml_card_btn.setArrowType(Qt.DownArrow)
+        self._ml_card_btn.setToolTip(
+            "Fold the margin card to one line and give its room to the "
+            "equation")
+        self._ml_card_btn.setVisible(False)
+        self._ml_card_btn.toggled.connect(self._ml_card_toggled)
+        self._ml_card_line = ""
+        self._ml_card_color = ""
+        v.addWidget(self._ml_card_btn)
+        v.addWidget(self._ml_card)
+        self._ml_warn = QLabel("")
+        self._ml_warn.setWordWrap(True)
+        self._ml_warn.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._ml_warn.setVisible(False)
+        v.addWidget(self._ml_warn)
+        self._ml_head_lines: list = []
 
         # L-I: THE MARGIN EQUATION of this amplifier -- the folded
         # terms as arctans with each frequency's certified formula
@@ -79,6 +137,9 @@ class MarginsBenchMixin:
         else:
             self._ml_eq = QLabel("")
             self._ml_eq.setWordWrap(True)
+            # from the top: centred, a short equation left a gap above
+            # it and a long one lost its first line
+            self._ml_eq.setAlignment(Qt.AlignTop | Qt.AlignLeft)
             self._ml_eq.setStyleSheet(
                 "font-family: 'Cascadia Mono', Consolas, monospace;")
         self._ml_eq.setMinimumHeight(80)
@@ -127,6 +188,13 @@ class MarginsBenchMixin:
             ["element", "class", "value", "dPM °/%", "dGM dB/%"])
         self.ms_tree.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.ms_tree.headerItem().setToolTip(
+            3, "The phase margin's change, in degrees, for a 1 % INCREASE\n"
+               "of the element: a negative value means lowering it gains\n"
+               "margin.")
+        self.ms_tree.headerItem().setToolTip(
+            4, "The gain margin's change, in dB, for a 1 % INCREASE of\n"
+               "the element.")
+        self.ms_tree.headerItem().setToolTip(
             1, "component: a netlist R/C/L -- an OP-invariant knob,\n"
                "the advice is exact (size additions in Compensate).\n"
                "re-bias: a device model parameter -- exact at THIS\n"
@@ -163,8 +231,302 @@ class MarginsBenchMixin:
         self._ml_vsplit.setStretchFactor(0, 1)
         self._ml_vsplit.setStretchFactor(1, 1)
         v.addWidget(self._ml_vsplit, 1)
+        # the stability conditions: a header line that opens the list
+        self._ml_stab_btn = QToolButton()
+        self._ml_stab_btn.setCheckable(True)
+        self._ml_stab_btn.setAutoRaise(True)
+        self._ml_stab_btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        self._ml_stab_btn.setArrowType(Qt.RightArrow)
+        self._ml_stab_btn.toggled.connect(self._ml_stab_toggled)
+        # the conditions in KaTeX, in the session's aliases like the
+        # equation above them, when WebEngine is present; plain text
+        # otherwise
+        if exprweb.WEBENGINE:                     # pragma: no cover
+            self._ml_stab = exprweb.ExprWebView()
+        else:
+            self._ml_stab = QPlainTextEdit()
+            self._ml_stab.setReadOnly(True)
+            self._ml_stab.setLineWrapMode(QPlainTextEdit.NoWrap)
+        self._ml_stab.setVisible(False)
+        self._ml_stab_text = ""          # the conditions as plain text
+        self._ml_stab_src = None         # the result they come from
+        # a long side prints its largest terms; this shows them all
+        self._ml_stab_full = QToolButton()
+        self._ml_stab_full.setText("full expressions")
+        self._ml_stab_full.setCheckable(True)
+        self._ml_stab_full.setAutoRaise(True)
+        self._ml_stab_full.setToolTip(
+            "Show every term of each condition. Off, a side with many\n"
+            "terms prints its largest at the operating point and says\n"
+            "how many are left out.")
+        self._ml_stab_full.toggled.connect(
+            lambda _on: self._ml_stab_render())
+        self._ml_stab_full.setVisible(False)
+        # a section of the splitter, between the equation and the
+        # corner comparison: opened, it is sized against the equation
+        # by the user; closed, it is one header line
+        box = QWidget()
+        bl = QVBoxLayout(box)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.setSpacing(0)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(self._ml_stab_btn)
+        row.addWidget(self._ml_stab_full)
+        row.addStretch(1)
+        bl.addLayout(row)
+        bl.addWidget(self._ml_stab)
+        box.setVisible(False)
+        self._ml_stab_box = box
+        self._ml_vsplit.insertWidget(1, box)
+        self._ml_vsplit.setCollapsible(1, False)
+        self._ml_vsplit.setStretchFactor(1, 0)
+        self._ml_stab_toggled(False)
         self._ml_tab = page
         return page
+
+    def ml_head_text(self) -> str:
+        """The card, the verdict, the warnings and the stability
+        conditions as plain text, one item a line: for copying and for
+        the tests."""
+        return "\n".join(self._ml_head_lines)
+
+    def _ml_card_toggled(self, on: bool):
+        """Open the card, or fold it to its one-line header."""
+        btn = self._ml_card_btn
+        btn.setArrowType(Qt.DownArrow if on else Qt.RightArrow)
+        filled = bool(self._ml_head_lines)
+        self._ml_card.setVisible(on and filled)
+        self._ml_warn.setVisible(on and filled
+                                 and bool(self._ml_warn.text()))
+        btn.setText("Margins" if on else self._ml_card_line)
+        color = "" if on else self._ml_card_color
+        btn.setStyleSheet(f"color: {color};" if color else "")
+
+    def _ml_stab_toggled(self, on: bool):
+        self._ml_stab_btn.setArrowType(Qt.DownArrow if on
+                                       else Qt.RightArrow)
+        show = on and bool(self._ml_stab_text)
+        self._ml_stab.setVisible(show)
+        self._ml_stab_full.setVisible(
+            show and hasattr(self._ml_stab, "set_payload"))
+        box = getattr(self, "_ml_stab_box", None)
+        if box is None:
+            return
+        if show:
+            box.setMaximumHeight(16777215)
+            self._ml_hand_size(1, 200)
+        else:
+            h = self._ml_stab_btn.sizeHint().height()
+            box.setMaximumHeight(h)
+            # the room the open section held goes back to the equation
+            szs = self._ml_vsplit.sizes()
+            if len(szs) > 1 and szs[1] > h:
+                szs[0] += szs[1] - h
+                szs[1] = h
+                self._ml_vsplit.setSizes(szs)
+
+    def _ml_stab_render(self):
+        """Put the conditions into their view: KaTeX from the result,
+        cut or full as the toggle says, or the plain text."""
+        if not hasattr(self._ml_stab, "set_payload"):
+            self._ml_stab.setPlainText(self._ml_stab_text)
+            return
+        from .. import theme                      # pragma: no cover
+
+        payload = None
+        if self._ml_stab_src is not None:
+            try:
+                payload = view.stability_katex(
+                    self._ml_stab_src,
+                    getattr(self.controller, "sym_aliases", {}),
+                    full=self._ml_stab_full.isChecked(),
+                    good=theme.GOOD, bad=theme.BAD)
+            except Exception:                     # noqa: BLE001
+                payload = None
+        if payload is None:
+            payload = {"lines": [rf"\text{{{ln}}}" for ln in
+                                 self._ml_stab_text.splitlines()],
+                       "values": {}}
+        self._ml_stab.set_payload(payload)
+
+    def _ml_knobs_text(self, n: int = 5) -> str:
+        """The n strongest PM handles of the last ledger, each with the
+        direction that gains margin and what that move gains, in the
+        move's own direction: "lower gm_MN0 (PM +0.30° per % lowered)".
+        A signed slope beside "lower" read either way (usability rerun).
+        Empty when no sensitivities are known."""
+        rows = [r for r in (getattr(self, "_ms_sens", None) or [])
+                if r.get("dpm_deg_per_pct")]
+        out = []
+        for r in rows[:n]:
+            d = r["dpm_deg_per_pct"]
+            verb, moved = ("raise", "raised") if d > 0 else ("lower",
+                                                           "lowered")
+            out.append(f"{verb} {r['symbol']} "
+                       f"(PM +{abs(d):.2f}° per % {moved})")
+        return ", ".join(out)
+
+    def _ml_set_head(self, led=None, stab_lines=(), stab_src=None):
+        """Fill the card, the warning list and the stability section
+        from a ledger, or clear them for None. `stab_src` is the solved
+        loop gain the stability conditions come from, for the KaTeX."""
+        from .. import theme
+
+        grid = self._ml_card_grid
+        while grid.count():
+            w = grid.takeAt(0).widget()
+            if w is not None:
+                w.deleteLater()
+        self._ml_head_lines = []
+        self._ml_warn.setText("")
+        self._ml_warn.setVisible(False)
+        self._ml_stab_text = ""
+        self._ml_stab_src = stab_src
+        if not hasattr(self._ml_stab, "set_payload"):
+            self._ml_stab.setPlainText("")
+        self._ml_stab_btn.setChecked(False)
+        self._ml_stab_box.setVisible(False)
+        self._ml_card_line = ""
+        self._ml_card_color = ""
+        self._ml_card_btn.setVisible(False)
+        if led is None:
+            return
+        ro = getattr(led, "readout", None)
+        res = [f"{r:.1e}" for r in (led.phase_residual_deg,
+                                    led.mag_residual_db) if r is not None]
+        res_line = (f"certificate residuals {', '.join(res)}: the shares "
+                    f"sum to the measured response within these"
+                    if res else "")
+        pairs = []
+        if led.pm_deg is not None:
+            pairs.append(("PM", f"{led.pm_deg:.1f}° at "
+                          f"{view.eng(led.f_unity_hz, 'Hz')}", res_line))
+        else:
+            pairs.append(("PM", "no unity crossing in band", ""))
+        if led.gm_db is not None:
+            pairs.append(("GM", f"{led.gm_db:.1f} dB at "
+                          f"{view.eng(led.f_180_hz, 'Hz')}", res_line))
+        unstable = ro is not None and ro.verdict == "unstable"
+        if ro is not None and not unstable:
+            if ro.peak_db is not None:
+                pairs.append(("closed-loop peak",
+                              f"{ro.peak_db:+.1f} dB at "
+                              f"{view.eng(ro.f_peak_hz, 'Hz')}", ""))
+            vm = ro.vector_margin
+            if vm is not None:
+                import math
+
+                pairs.append((
+                    "vector margin",
+                    f"0, through the critical point at "
+                    f"{view.eng(ro.f_vm_hz, 'Hz')}" if vm <= 0 else
+                    f"{vm:.2f}, Ms {-20 * math.log10(vm):.1f} dB at "
+                    f"{view.eng(ro.f_vm_hz, 'Hz')}",
+                    "min |1 - T| over the band; Ms is its inverse"))
+            dm = ro.delay_margin_s
+            if dm is not None:
+                pairs.append(("delay margin",
+                              "0" if dm <= 0 else view.eng(dm, "s"),
+                              "the smallest added delay that brings a "
+                              "crossing to the critical phase"))
+        sh = ro.crossover_shift if ro is not None else None
+        if sh is not None:
+            side = "past" if sh > 0 else "below"
+            pairs.append(("f_u against GBW",
+                          f"{abs(sh):.0%} {side} GBW "
+                          f"{view.eng(ro.gbw_hz, 'Hz')}", ""))
+        stab = getattr(led, "stability", None)
+        col0 = 0
+        if stab:
+            good = stab["verdict"] == "stable"
+            color = theme.GOOD if good else theme.BAD
+            badge = QLabel(stab["verdict"].upper())
+            badge.setStyleSheet(
+                f"color: {color}; border: 1px solid {color}; "
+                f"border-radius: 3px; padding: 1px 6px; "
+                f"font-weight: bold;")
+            badge.setToolTip("\n".join(x for x in (stab["reason"],
+                                                     res_line) if x))
+            grid.addWidget(badge, 0, 0, 2, 1, Qt.AlignTop)
+            col0 = 1
+        per_row = 3
+        for k, (name, value, tip) in enumerate(pairs):
+            r, c = divmod(k, per_row)
+            lab = QLabel(name)
+            lab.setStyleSheet(f"color: {theme.DISABLED};")
+            val = QLabel(value)
+            val.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            if tip:
+                lab.setToolTip(tip)
+                val.setToolTip(tip)
+            grid.addWidget(lab, r, col0 + 2 * c, Qt.AlignRight)
+            grid.addWidget(val, r, col0 + 2 * c + 1, Qt.AlignLeft)
+        grid.setColumnStretch(col0 + 2 * per_row, 1)
+        knobs = self._ml_knobs_text()
+        if knobs:
+            row = (len(pairs) + per_row - 1) // per_row
+            lab = QLabel("knobs")
+            lab.setStyleSheet(f"color: {theme.DISABLED};")
+            tip = ("The five strongest handles on PM, by |dPM| per percent "
+                   "of the element's value, with the direction that gains "
+                   "margin. A component is an exact knob; a device "
+                   "parameter moves with its bias. Full list in "
+                   "Sensitivities.")
+            lab.setToolTip(tip)
+            val = QLabel(knobs)
+            val.setWordWrap(True)
+            val.setToolTip(tip)
+            val.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            grid.addWidget(lab, row, col0, Qt.AlignRight | Qt.AlignTop)
+            grid.addWidget(val, row, col0 + 1, 1, 2 * per_row - 1)
+        warns = list(ro.warnings) if ro is not None else []
+        if warns:
+            self._ml_warn.setText("\n".join(f"⚠ {w}" for w in warns))
+            self._ml_warn.setStyleSheet(f"color: {theme.WARN};")
+            self._ml_warn.setVisible(True)
+        stab_lines = list(stab_lines)
+        if stab_lines:
+            head = stab_lines[0].removeprefix("stability: ")
+            body = [ln.strip() for ln in stab_lines[1:]]
+            self._ml_stab_btn.setText(
+                f"Stability conditions: {head}"
+                + (f" ({len(body)} conditions)" if body else ""))
+            self._ml_stab_btn.setEnabled(bool(body))
+            self._ml_stab_text = "\n".join(body)
+            self._ml_stab_render()
+            self._ml_stab_box.setVisible(True)
+            # closed: one header line, now and again once the splitter
+            # has laid out the section it just gained
+            from PySide6.QtCore import QTimer
+
+            self._ml_stab_toggled(False)
+            QTimer.singleShot(0, lambda: self._ml_stab_toggled(
+                self._ml_stab_btn.isChecked()))
+        self._ml_head_lines = (
+            ["  /  ".join(f"{n} {v}" for n, v, _t in pairs)
+             + (f"   ({res_line})" if res_line else "")]
+            + ([f"knobs: {knobs}"] if knobs else [])
+            + ([f"{stab['verdict'].upper()}: {stab['reason']}"]
+               if stab else [])
+            + [f"WARNING: {w}" for w in warns]
+            + stab_lines)
+        # the folded header: the verdict, PM and GM, and how many
+        # warnings the open card would show
+        short = [v for n, v, _t in pairs if n in ("PM", "GM")]
+        head = [f"PM {short[0]}"] if short else []
+        if len(short) > 1:
+            head.append(f"GM {short[1]}")
+        if stab:
+            head.insert(0, stab["verdict"].upper())
+            self._ml_card_color = (theme.GOOD if stab["verdict"] == "stable"
+                                   else theme.BAD)
+        if warns:
+            head.append(f"{len(warns)} warning"
+                        + ("s" if len(warns) > 1 else ""))
+        self._ml_card_line = "   ".join(head) or "Margins"
+        self._ml_card_btn.setVisible(True)
+        self._ml_card_toggled(self._ml_card_btn.isChecked())
 
     def _sens_page(self):
         """The sensitivity WORKBENCH: the roots table beside the
@@ -173,12 +535,73 @@ class MarginsBenchMixin:
         details on the right, the schematic lights up above."""
         page = QWidget()
         v = QVBoxLayout(page)
+        from PySide6.QtWidgets import QLineEdit
+
         split = QSplitter()
         split.addWidget(self.ml_tbl)
-        split.addWidget(self.ms_tree)
+        right = QWidget()
+        rv = QVBoxLayout(right)
+        rv.setContentsMargins(0, 0, 0, 0)
+        self.ms_filter = QLineEdit()
+        self.ms_filter.setPlaceholderText(
+            "filter elements, e.g. MP2, Cc, gds")
+        self.ms_filter.setClearButtonEnabled(True)
+        self.ms_filter.setToolTip(
+            f"Without a filter the {MS_TOP} strongest handles show; a\n"
+            "filter searches every element row. Click a column header\n"
+            "to sort: dPM and dGM sort by magnitude.")
+        self.ms_filter.textChanged.connect(self._ms_apply_filter)
+        rv.addWidget(self.ms_filter)
+        rv.addWidget(self.ms_tree)
+        split.addWidget(right)
         v.addWidget(split)
+        hdr = self.ms_tree.header()
+        hdr.setSectionsClickable(True)
+        hdr.setSortIndicatorShown(True)
+        hdr.sectionClicked.connect(self._ms_sort)
         self._ms_tab = page
         return page
+
+    def _ms_sort(self, col: int):
+        """Sort the element tree by a column: dPM and dGM by magnitude,
+        strongest first on the first click."""
+        hdr = self.ms_tree.header()
+        if (hdr.sortIndicatorSection() == col
+                and getattr(self, "_ms_sort_state", None) == col):
+            order = (Qt.AscendingOrder
+                     if hdr.sortIndicatorOrder() == Qt.DescendingOrder
+                     else Qt.DescendingOrder)
+        else:
+            order = (Qt.DescendingOrder if col in _SortItem.NUMERIC
+                     else Qt.AscendingOrder)
+        self._ms_sort_state = col
+        hdr.setSortIndicator(col, order)
+        self.ms_tree.sortItems(col, order)
+
+    def _ms_apply_filter(self, _text=None):
+        """Show the strongest MS_TOP rows, or every row whose element,
+        or one of whose parameters, contains the filter text."""
+        flt = getattr(self, "ms_filter", None)
+        needle = flt.text().strip().lower() if flt is not None else ""
+        tree = self.ms_tree
+        for k in range(tree.topLevelItemCount()):
+            it = tree.topLevelItem(k)
+            if not needle:
+                it.setHidden(k >= MS_TOP)
+                for j in range(it.childCount()):
+                    it.child(j).setHidden(False)
+                continue
+            own = needle in it.text(0).lower()
+            hit = False
+            for j in range(it.childCount()):
+                ch = it.child(j)
+                m = (own or needle in ch.text(0).lower()
+                     or needle in (ch.toolTip(0) or "").lower())
+                ch.setHidden(not m)
+                hit = hit or m
+            it.setHidden(not (own or hit))
+            if hit and not own:
+                it.setExpanded(True)
 
     def _ml_hand_size(self, idx: int, want: int):
         """A splitter child shown for the first time inherits size 0
@@ -306,7 +729,7 @@ class MarginsBenchMixin:
         self.mlc_tbl.setVisible(False)
         self._ml_eq.setVisible(False)
         self._ml_eq_lines = []
-        self._ml_head.setText("")
+        self._ml_set_head(None)
         self._ml_rows = []
         self._ms_sens = []
         self._ms_map = {}
@@ -415,7 +838,7 @@ class MarginsBenchMixin:
         lands, and again when a port expansion arrives and the bare
         G_eff in it can be replaced by the algebra behind it."""
         from ...analysis.marginledger import (margin_equation,
-                                              margin_equation_latex,
+                                              margin_equation_table_latex,
                                               margin_equation_text)
         try:
             eq = margin_equation(led)
@@ -425,7 +848,7 @@ class MarginsBenchMixin:
         if hasattr(self._ml_eq, "set_payload"):      # pragma: no cover
             aliases = getattr(self.controller, "sym_aliases", {})
             self._ml_eq.set_payload({
-                "lines": margin_equation_latex(
+                "lines": margin_equation_table_latex(
                     eq, texer=lambda n: view.symbol_tex(
                         n, aliases=aliases)),
                 "values": {}})
@@ -752,10 +1175,14 @@ class MarginsBenchMixin:
                            label=nm if nm[:1] in ("p", "z")
                            and nm[1:].isdigit() else None)
         # the right panel becomes THIS singularity's contributor list
-        # -- the detailed, investigable twin of the schematic gradient
+        # -- the detailed, investigable twin of the schematic gradient;
+        # a root without one says why, instead of leaving the previous
+        # selection's list on screen
+        it = self.ml_tbl.item(r, 0)
         if e.root_sens:
-            it = self.ml_tbl.item(r, 0)
             self._ms_fill_root(e, it.text() if it else None)
+        else:
+            self._ms_fill_none(e, nm or (it.text() if it else ""))
         # ALL stored root sensitivities light, weighted by relative strength --
         # the gradient replaces any cutoff: the strongest contributors
         # read most emphasized and the tail fades instead of being
@@ -772,6 +1199,43 @@ class MarginsBenchMixin:
         # quantity neither view displayed.
         weights = self._ml_contrib_weights(e, self._ms_map)
         self._ml_light(weights, net=e.node or None)
+
+    @staticmethod
+    def _ml_no_sens_reason(e) -> str:
+        """Why a ledger row has no contributor list."""
+        from ...analysis.marginledger import (ROOT_SENS_MIN_MAG_DB,
+                                              ROOT_SENS_MIN_PHASE_DEG)
+
+        if e.kind not in ("pole", "zero"):
+            return (f"a {e.kind} row has no contributors of its own; "
+                    f"select one of its roots")
+        ph = (f"{e.phase_deg:+.1f}° at f_u" if e.phase_deg is not None
+              else "no phase at f_u")
+        mg = (f"{e.mag_db:+.1f} dB at f_180" if e.mag_db is not None
+              else "no gain at f_180")
+        return (f"no contributors computed: it moves the margins by {ph} "
+                f"and {mg}, under the {ROOT_SENS_MIN_PHASE_DEG:g}° and "
+                f"{ROOT_SENS_MIN_MAG_DB:g} dB floors below which the "
+                f"ledger keeps no root sensitivities")
+
+    def _ms_fill_none(self, e, label: str):
+        """The right panel for a root without contributors: the reason,
+        not the previous selection's list."""
+        self._ms_filling = True
+        try:
+            tree = self.ms_tree
+            tree.clear()
+            tree.setHeaderLabels(
+                [f"contributors to {label or self._ml_term(e)} "
+                 f"({view.eng(e.f0_hz, 'Hz')})", "", "", "", "", ""])
+            why = self._ml_no_sens_reason(e)
+            item = QTreeWidgetItem([why])
+            item.setToolTip(0, why)
+            item.setFirstColumnSpanned(True)
+            tree.addTopLevelItem(item)
+        finally:
+            self._ms_filling = False
+        self.statusBar().showMessage(f"{label}: {why}")
 
     @staticmethod
     def _ml_contrib_weights(e, ms_map, *, floor: float = 0.03) -> dict:
@@ -828,7 +1292,7 @@ class MarginsBenchMixin:
         PM."""
         sens = getattr(self, "_ms_sens", None) or []
         if not sens or self.controller is None:
-            self.statusBar().showMessage("compute the margin ledger first")
+            self.statusBar().showMessage("press Explain the margins first")
             return []
         want = {r["symbol"] for r in sens[:top]}
         self._clear_keep_ticks()
@@ -869,7 +1333,7 @@ class MarginsBenchMixin:
             return self.controller.margin_ledger(probe,
                                                  complexity=cplx)
 
-        self._launch(fn, f"margin ledger at {probe}…", est_s=None,
+        self._launch(fn, f"explaining the margins at {probe}…", est_s=None,
                      on_done=self._on_margins_done)
 
     def margins_sync(self, probe, complexity: int = 1):
@@ -879,15 +1343,21 @@ class MarginsBenchMixin:
         self._on_margins_done(out)
         return out
 
-    def _ml_stability_lines(self, probe) -> list[str]:
-        """The stability conditions of the loop gain on screen, when it is
-        this probe's and was solved with symbols kept. The ledger itself
-        works on the numeric T0, which has no symbols to state them in."""
+    def _ml_stab_source(self, probe):
+        """The loop gain on screen, when it is this probe's: the result
+        the stability conditions come from. The ledger itself works on
+        the numeric T0, which has no symbols to state them in."""
         r = getattr(self, "result", None)
         if r is None or getattr(r, "qty", None) != "T" or \
                 getattr(r, "inp", None) != probe:
-            return []
-        return view.stability_lines(r)
+            return None
+        return r
+
+    def _ml_stability_lines(self, probe) -> list[str]:
+        """The stability conditions of the loop gain on screen, when it is
+        this probe's and was solved with symbols kept."""
+        r = self._ml_stab_source(probe)
+        return view.stability_lines(r) if r is not None else []
 
     def _on_margins_done(self, out):
         self._tick.stop()
@@ -896,34 +1366,10 @@ class MarginsBenchMixin:
         self.cancel_btn.hide()
         self._job_finished(self.ledger_btn)
         led, sens = out["ledger"], out["sensitivities"]
-        head = []
-        if led.pm_deg is not None:
-            head.append(f"PM {led.pm_deg:.1f}° at "
-                        f"{view.eng(led.f_unity_hz, 'Hz')}")
-        if led.gm_db is not None:
-            head.append(f"GM {led.gm_db:.1f} dB at "
-                        f"{view.eng(led.f_180_hz, 'Hz')}")
-        ro = getattr(led, "readout", None)
-        if ro is not None:
-            # beside the margins, in the readout's own words: the
-            # closed-loop peak, the vector and delay margins and the
-            # crossover against GBW, which the margins alone hide
-            extra = ro.margin_line(margins=False)
-            if extra:
-                head.append(extra)
-        res = [f"{r:.1e}" for r in (led.phase_residual_deg,
-                                    led.mag_residual_db) if r is not None]
-        stab = getattr(led, "stability", None)
-        warns = list(ro.warnings) if ro is not None else []
-        self._ml_head.setText(
-            "  /  ".join(head)
-            + (f"   (certificate residuals {', '.join(res)})" if res
-               else "  no crossing in band")
-            + (f"\n{stab['verdict'].upper()}: {stab['reason']}"
-               if stab else "")
-            + "".join(f"\nWARNING: {w}" for w in warns)
-            + "".join(f"\n{ln}" for ln in self._ml_stability_lines(
-                self.probe_combo.currentText())))
+        probe = self.probe_combo.currentText()
+        self._ms_sens = sens              # the card's knobs read it
+        self._ml_set_head(led, self._ml_stability_lines(probe),
+                          self._ml_stab_source(probe))
 
         from ...analysis.marginledger import margin_equation_names
 
@@ -1016,6 +1462,12 @@ class MarginsBenchMixin:
                         for tt in e.taus)
                     prev = it.toolTip()           # the shared-root note
                     it.setToolTip(f"{prev}\n\n{tt_txt}" if prev else tt_txt)
+                if j == 4 and not e.root_sens:
+                    why = self._ml_no_sens_reason(e)
+                    if e.kind in ("pole", "zero"):
+                        it.setText("below the floor")
+                        it.setForeground(QBrush(QColor(_theme.DISABLED)))
+                    it.setToolTip(why)
                 if j == 4 and e.root_sens:
                     it.setToolTip("\n".join(
                         f"{m['symbol']}: df0 {m['df0']:+.3f} %/%, "
@@ -1026,7 +1478,7 @@ class MarginsBenchMixin:
         self._ms_fill(sens)
         self.tabs.setCurrentWidget(self._ml_tab)
         self.statusBar().showMessage(
-            f"margin ledger: {len(entries)} terms, "
+            f"margins explained: {len(entries)} terms, "
             f"{len(sens)} element rows")
 
     def _ms_local_name(self, symbol: str, under: str | None) -> str:
@@ -1203,18 +1655,18 @@ class MarginsBenchMixin:
                 groups.setdefault(r["insts"][0], []).append(r)
         tops = []
         for r in singles:
-            it = QTreeWidgetItem(self._ms_cells(r["symbol"], r))
+            it = _SortItem(self._ms_cells(r["symbol"], r))
             tops.append((abs(r["dpm_deg_per_pct"] or 0.0), it))
         for inst, rows in groups.items():
             rows.sort(key=lambda r: -abs(r["dpm_deg_per_pct"] or 0.0))
             tot_pm = sum(r["dpm_deg_per_pct"] or 0.0 for r in rows)
             tot_gm = sum(r["dgm_db_per_pct"] or 0.0 for r in rows)
-            head = QTreeWidgetItem(
+            head = _SortItem(
                 [inst, "device", "", f"{tot_pm:+.4f}", f"{tot_gm:+.4f}"])
             head.setToolTip(
                 3, "every parameter of this device up 1% together")
             for r in rows:
-                it = QTreeWidgetItem(
+                it = _SortItem(
                     self._ms_cells(self._ms_local_name(r["symbol"],
                                                        inst), r))
                 if it.text(0) != r["symbol"]:
@@ -1225,10 +1677,13 @@ class MarginsBenchMixin:
             tops.append(
                 (abs(rows[0]["dpm_deg_per_pct"] or 0.0), head))
         tops.sort(key=lambda t: -t[0])
-        for k, (_, it) in enumerate(tops[:14]):
+        # every row is in the tree; past the strongest MS_TOP they show
+        # when the filter asks for them
+        for k, (_, it) in enumerate(tops):
             tree.addTopLevelItem(it)
             if k < 3 and it.childCount():
                 it.setExpanded(True)
+        self._ms_apply_filter()
 
     def compare_margins(self):
         if self.controller is None or not self.controller.op_points:
@@ -1250,7 +1705,7 @@ class MarginsBenchMixin:
             return compare_ledgers(out["ledgers"], out["labels"],
                                    ref_index=out["ref_index"])
 
-        self._launch(fn, f"margin ledgers over {n} operating points…",
+        self._launch(fn, f"explaining the margins over {n} operating points…",
                      est_s=None, on_done=self._on_margins_cmp)
 
     def margins_cmp_sync(self, probe):
@@ -1313,8 +1768,8 @@ class MarginsBenchMixin:
         tbl.setItem(r, n + 1,
                     QTableWidgetItem(f"{max(os_) - min(os_):.1f}"))
         tbl.setVisible(True)
-        self._ml_hand_size(1, 220)
+        self._ml_hand_size(2, 220)
         self.tabs.setCurrentWidget(self._ml_tab)
         self.statusBar().showMessage(
-            f"per-corner ledger: {len(rows)} terms over {n} points; "
+            f"margins explained per corner: {len(rows)} terms over {n} points; "
             "rows ranked by drift")

@@ -55,8 +55,32 @@ def test_margins_tab_fills_and_follows_the_bench(qapp, tmp_path):
             out = w.margins_sync("IPRB0")
         led = out["ledger"]
         assert led.pm_deg is not None
-        assert "PM" in w._ml_head.text()
-        assert "certificate" in w._ml_head.text()
+        assert "PM" in w.ml_head_text()
+        assert "certificate" in w.ml_head_text()
+        # the card: the verdict as a badge, then label and value pairs
+        from PySide6.QtWidgets import QLabel
+        texts = [w._ml_card_grid.itemAt(i).widget().text()
+                 for i in range(w._ml_card_grid.count())
+                 if isinstance(w._ml_card_grid.itemAt(i).widget(), QLabel)]
+        assert texts[0] in ("STABLE", "UNSTABLE")
+        assert "PM" in texts and "GM" in texts
+        # the card folds to one line carrying the verdict and the
+        # margins, and the fold survives the next ledger
+        btn = w._ml_card_btn
+        assert btn.isVisibleTo(w) and btn.isChecked()
+        assert w._ml_card.isVisibleTo(w)
+        btn.setChecked(False)
+        assert not w._ml_card.isVisibleTo(w)
+        assert not w._ml_warn.isVisibleTo(w)
+        assert btn.text().startswith(texts[0])
+        assert "PM " in btn.text() and "GM " in btn.text()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            w.margins_sync("IPRB0")
+        assert not btn.isChecked() and not w._ml_card.isVisibleTo(w)
+        assert btn.text().startswith(texts[0])
+        btn.setChecked(True)
+        assert w._ml_card.isVisibleTo(w) and btn.text() == "Margins"
         # the folded contributor story: singularities only (the T0
         # anchor lives in the equation), ascending frequency, rest last
         assert w.ml_tbl.rowCount() >= 4
@@ -182,7 +206,7 @@ def test_margins_tab_fills_and_follows_the_bench(qapp, tmp_path):
         assert not w._ml_cmp_act.isVisible()
         # clearing hook (the OP-switch path)
         w._ml_clear()
-        assert w.ml_tbl.rowCount() == 0 and w._ml_head.text() == ""
+        assert w.ml_tbl.rowCount() == 0 and w.ml_head_text() == ""
     finally:
         w.close()
         type(w).settings_path = None
@@ -740,8 +764,134 @@ def test_stability_conditions_and_boundary_reach_the_bench(qapp, tmp_path):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             w.margins_sync("IPRB0")
-        head = w._ml_head.text()
+        head = w.ml_head_text()
         assert "stability: Lienard-Chipart conditions, order 5" in head
         assert "D4:" in head and "inf" not in head
+        # the conditions sit in their own section, closed by default
+        assert not w._ml_stab_box.isHidden() and w._ml_stab.isHidden()
+        assert "order 5" in w._ml_stab_btn.text()
+        w._ml_stab_btn.setChecked(True)
+        assert not w._ml_stab.isHidden()
+        assert "D4:" in w._ml_stab_text
+        # the KaTeX form: one line per condition, a mark, the name
+        # subscripted, long sides cut to their largest terms unless full
+        from circuitinsight.gui import view
+        from circuitinsight.gui.view import report as _rep
+        keep_terms = _rep.STABILITY_TERMS
+        _rep.STABILITY_TERMS = 1          # this small loop: cut at one
+        try:
+            cut = view.stability_katex(r)
+            full = view.stability_katex(r, full=True)
+        finally:
+            _rep.STABILITY_TERMS = keep_terms
+        assert len(cut["lines"]) == len(r.hurwitz.conditions)
+        assert all(r"\checkmark" in ln for ln in cut["lines"])
+        assert any(ln.split(r"\quad ", 1)[1].startswith("a_{5}")
+                   for ln in cut["lines"])
+        assert any("more terms" in ln for ln in cut["lines"])
+        assert not any("more terms" in ln for ln in full["lines"])
+        assert sum(map(len, full["lines"])) > sum(map(len, cut["lines"]))
+        assert "gm_I0_MP2" in cut["values"]
+    finally:
+        w.close()
+
+
+def test_knobs_sorting_filter_and_whatif_target(qapp, tmp_path):
+    """The card names the strongest PM knobs with direction; the element
+    tree sorts by magnitude and filters; What-if answers a target margin
+    with the factor and what it means for the element."""
+    from circuitinsight.gui.app import MainWindow
+
+    w = MainWindow()
+    type(w).settings_path = None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            w.open_session(FIX / "miller" / "tb_ota2s_stb.cin.json",
+                           FIX / "miller" / "psf_stb", None)
+            r = w.controller.loop_gain("IPRB0",
+                                       keep=["gm_I0_MP2", "I0_Cc"])
+            w._show(r)
+            w.margins_sync("IPRB0")
+        knobs = [ln for ln in w._ml_head_lines if ln.startswith("knobs:")]
+        assert knobs and knobs[0].count("° per %") == 5
+        first = w._ms_sens[0]
+        assert first["symbol"] in knobs[0]
+        up = first["dpm_deg_per_pct"] > 0
+        head = knobs[0].split(",")[0]
+        # the gain is stated in the move's own direction, never signed
+        # against the verb (usability rerun)
+        assert ("raise" if up else "lower") in head
+        assert ("raised" if up else "lowered") in head
+        assert f"PM +{abs(first['dpm_deg_per_pct']):.2f}°" in head
+
+        # sorted by |dPM|, strongest first
+        w._ms_sort(3)
+        vals = [abs(float(w.ms_tree.topLevelItem(i).text(3)))
+                for i in range(w.ms_tree.topLevelItemCount())]
+        assert vals == sorted(vals, reverse=True)
+        # the filter shows matching elements only
+        w.ms_filter.setText("MP2")
+        shown = [w.ms_tree.topLevelItem(i).text(0)
+                 for i in range(w.ms_tree.topLevelItemCount())
+                 if not w.ms_tree.topLevelItem(i).isHidden()]
+        assert shown and all("MP2" in s for s in shown)
+        w.ms_filter.setText("")
+
+        # the target margin: a factor, confirmed by the sliders
+        assert w._wf_target_row.isVisibleTo(w._whatif_tab)
+        k = w.whatif_target(70.0, "gm_I0_MP2")
+        assert k is not None and 1.0 < k < 4.0
+        assert "bias current" in w._wf_answer.text()
+        assert "PM 70." in w._wf_pm.text() or "PM 69." in w._wf_pm.text()
+        k = w.whatif_target(70.0, "I0_Cc")
+        assert k is not None and "pF" in w._wf_answer.text()
+        # the slider the first search moved is named: the search holds it
+        assert "With the other sliders as set: gm_I0_MP2 ×" in \
+            w._wf_answer.text()
+        # through the button, the spin's target -- clicked() once sent
+        # its checked flag as the target, and every search sought 0 deg
+        w._wf_target.setValue(65.0)
+        w._wf_knob.setCurrentText("gm_I0_MP2")
+        w._wf_find.click()
+        assert w._wf_answer.text().startswith("PM 65.0° needs gm_I0_MP2 ×")
+        assert w.whatif_target(89.0, "I0_Cc") is None
+        assert "No factor" in w._wf_answer.text()
+    finally:
+        w.close()
+
+
+def test_a_root_below_the_floor_says_why_it_has_no_contributors(qapp):
+    """A pole or zero that moves the margins by less than the floors
+    keeps no root sensitivities. Selecting it must say so, in its
+    table cell and in the contributor panel, and must not leave the
+    previous selection's contributors on screen."""
+    from circuitinsight.gui.app import MainWindow
+
+    w = MainWindow()
+    type(w).settings_path = None
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            w.open_session(FIX / "miller" / "tb_ota2s_stb.cin.json",
+                           FIX / "miller" / "psf_stb", None)
+            w.margins_sync("IPRB0")
+        rows = w._ml_rows
+        k = next(i for i, e in enumerate(rows)
+                 if e.kind in ("pole", "zero") and not e.root_sens)
+        j = next(i for i, e in enumerate(rows) if e.root_sens)
+        assert w.ml_tbl.item(k, 4).text() == "below the floor"
+        assert "floors" in w.ml_tbl.item(k, 4).toolTip()
+
+        w.ml_tbl.selectRow(j)
+        qapp.processEvents()
+        assert w.ms_tree.topLevelItemCount() > 1
+        w.ml_tbl.selectRow(k)
+        qapp.processEvents()
+        assert w.ms_tree.topLevelItemCount() == 1
+        text = w.ms_tree.topLevelItem(0).text(0)
+        assert text.startswith("no contributors computed")
+        assert "2° and 0.5 dB floors" in text
+        assert "no contributors computed" in w.statusBar().currentMessage()
     finally:
         w.close()

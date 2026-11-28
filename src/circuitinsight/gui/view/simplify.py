@@ -171,6 +171,16 @@ def _drop_common_scale(e, sig: int):
     except Exception:
         return e
 
+def _expr_terms(poly) -> int:
+    """len(Add.make_args(poly.as_expr())) of a Poly in s over a polynomial
+    domain, without building the expression: thousands of terms on a full
+    solve, built only to be found too many. as_expr keeps the coefficient
+    of each s^k, k > 0, as one product, and spreads the constant one."""
+    coeffs = poly.rep.to_list()
+    if not coeffs:
+        return 1
+    return len(coeffs[-1]) + sum(1 for c in coeffs[:-1] if c)
+
 def _raw_tf_lines(result, max_terms: int = 14, base: bool = True,
                   wrap: bool = False, aliases: dict | None = None):
     """H(s) = N(s)/D(s) with SYMBOLIC coefficients — the expanded textbook form
@@ -189,6 +199,9 @@ def _raw_tf_lines(result, max_terms: int = 14, base: bool = True,
     except Exception:
         return []
     s = result.tf.s
+    if (npoly.domain.is_PolynomialRing and dpoly.domain.is_PolynomialRing
+            and _expr_terms(npoly) + _expr_terms(dpoly) > max_terms):
+        return []
     ne, de = npoly.as_expr(), dpoly.as_expr()
     if not ((ne.free_symbols | de.free_symbols) - {s}):
         return []                                     # nothing symbolic to show
@@ -337,7 +350,7 @@ def _expr_lines(result, base: bool = True, wrap: bool = False,
     lines = []
     a0_sym = None
     try:
-        e = round_expr(result.tf.dc_gain(), factored=True)
+        e = round_expr(_dc_ratio(result.tf), factored=True)
         if e.free_symbols:
             a0_sym = latex_eng(e, base, wrap, aliases, num_tags="A0")
     except Exception:
@@ -375,6 +388,7 @@ def _expr_lines(result, base: bool = True, wrap: bool = False,
     # looking noise below an already-complete factored form.
     tf = result.tf
     shown_symbolic = False
+    numerals = []
     edge_pairs = (((r"p_1 = ", _num_den(tf)[1]),
                    (r"z_1 = ", _num_den(tf)[0]))
                   if getattr(result, "simplified", False) else ())
@@ -385,20 +399,131 @@ def _expr_lines(result, base: bool = True, wrap: bool = False,
         e = round_expr(-edge, factored=True)         # -edge = s-plane root (rad/s)
         if getattr(e, "free_symbols", set()):        # symbolic => worth showing
             tag = "p1" if label.startswith(r"p_") else "z1"
-            lines.append((label, latex_eng(e, base, wrap, aliases,
-                                           num_tags=tag)))
+            lines.append((label, _root_tex(e, edge, tf, base, wrap, aliases,
+                                           tag)))
             shown_symbolic = True
-    if shown_symbolic:
-        note = (r"\mathrm{N,D:\ exact\ symbolic;\ }p_1,z_1\mathrm{\ in\ rad/s.}"
-                if raw else
-                r"\mathrm{N,D:\ numeric\ corners.\quad}"
-                r"p_1,z_1\mathrm{:\ symbolic,\ rad/s.}")
+            numerals += _numeral_units(e)
+    # the note says HOW the form was made: "N,D: exact symbolic" once
+    # closed a pruned lowest-order form, and the copied LaTeX of a form
+    # over its tolerance read as final
+    made = _made_tex(result)
+    if shown_symbolic or made:
+        coef = (r"symbolic\ coefficients" if raw
+                else r"numeric\ corners")
+        note = (r"\mathrm{N,D:\ " + (made + r",\ " if made else "")
+                + coef + r".}")
+        if shown_symbolic:
+            note += r"\quad p_1,z_1\mathrm{\ in\ rad/s.}"
         lines.append(("", note))
+        if numerals:
+            lines.append(("", _numerals_tex(numerals)))
+        over = _over_tex(result)
+        if over:
+            lines.append(("", over))
     return _memo(lines)
+
+
+def _numeral_units(e) -> list:
+    """The numerals of a root formula with their units (dimensions.py):
+    the lecturer of the usability rerun read "19.82 p" as picofarads and
+    the pole failed their unit check; it is in S^2."""
+    try:
+        from ...dimensions import RAD_S, numeral_units
+
+        return numeral_units(e, RAD_S)
+    except Exception:                             # noqa: BLE001
+        return []
+
+
+def _numerals_tex(items) -> str:
+    """One \\mathrm line: each numeral and its unit."""
+    from ...dimensions import PURE, numeral_text, unit_tex
+
+    seen, parts = set(), []
+    for v, u in items:
+        key = numeral_text(v)
+        if key in seen:
+            continue
+        seen.add(key)
+        if key[-2:] in (" u", " u"):
+            key = key[:-1] + "µ"              # as latex_eng prints it
+        num = key.replace(" ", r"\,").replace(" ", r"\,")
+        num = r"\mathrm{" + num + "}"
+        if u is None:
+            parts.append(num + r"\mathrm{\ of\ no\ fixed\ unit}")
+        elif u == PURE:
+            parts.append(num + r"\mathrm{\ a\ pure\ number}")
+        else:
+            parts.append(num + r"\mathrm{\ in\ }" + unit_tex(u))
+    return r"\mathrm{numerals:\ }" + r",\ ".join(parts)
+
+
+def _made_tex(result) -> str:
+    """How a form was made, as \\mathrm text, or "" for the exact solve."""
+    if getattr(result, "reduced_order", False):
+        poles = getattr(result, "poles_hz", None)
+        n = 0 if poles is None else len(poles)
+        return (rf"lowest\ order,\ {n}\ pole" + ("s" if n != 1 else ""))
+    if getattr(result, "simplified", False):
+        return r"terms\ pruned,\ all\ poles\ kept"
+    return ""
+
+
+def _over_tex(result) -> str:
+    """A lowest-order form over its allowed error, said beside the form
+    itself, or "" when it is within it or not judged that way."""
+    if not getattr(result, "reduced_order", False):
+        return ""
+    score = getattr(result, "band_score", None)
+    if (score is None or getattr(result, "band_score_unit", "") != "x budget"
+            or score <= 1.0):
+        return ""
+    return (r"\mathrm{NOT\ within\ the\ allowed\ error\ of\ the\ full"
+            rf"\ model:\ }}{score:.2g}\times\mathrm{{\ of\ it.}}")
+
+def _root_tex(e, edge, tf, base, wrap, aliases, tag) -> str:
+    """An s-plane root e = -edge in LaTeX. A root in the left half plane,
+    negative at the operating point, is written as minus its positive
+    form, -(2 g_a g_b + g_c g_d)/(C g_e), not with a minus on every
+    numerator term (user preference); a right-half-plane root keeps its
+    own sign."""
+    from .format import latex_eng
+
+    try:
+        vals = getattr(tf, "values", {}) or {}
+        point = {x: vals[str(x)] for x in e.free_symbols}
+        lhp = complex(e.xreplace(point)).real < 0
+    except Exception:                             # noqa: BLE001
+        lhp = False
+    if not lhp:
+        return latex_eng(e, base, wrap, aliases, num_tags=tag)
+    pos = round_expr(edge, factored=True)
+    tex = latex_eng(pos, base, wrap, aliases, num_tags=tag)
+    if pos.is_Add:
+        tex = rf"\left({tex}\right)"
+    return "-" + tex
+
 
 def _num_den(tf):
     """(numerator, denominator) Polys in s of a TransferFunction."""
     return tf.num_den
+
+def _dc_ratio(tf):
+    """H(0) as n(0)/d(0), for round_expr. tf.dc_gain() simplifies the same
+    ratio, which was most of the time of a display; round_expr cancels it
+    to the same rational function either way, so the lines do not change.
+    A dc gain already computed is used as it is."""
+    import sympy as sp
+
+    got = tf.__dict__.get("_dc_gain")
+    if got is not None:
+        return got
+    try:
+        n, d = tf.num_den
+    except Exception:                             # noqa: BLE001
+        return tf.dc_gain()
+    d0 = d.eval(0)
+    return sp.zoo if d0 == 0 else n.eval(0) / d0
 
 def _edge_ratio(poly):
     """a0/a1 of a Poly in s -- the dominant root's magnitude (rad/s) when the
@@ -415,7 +540,9 @@ def expr_value_map(result) -> dict:
     the hover tooltip: name -> '360 uS'. Names are the raw join keys -- the same
     identity the web view's \\htmlData tags carry."""
     vals = getattr(result.tf, "values", {}) or {}
-    present = {str(x) for x in result.tf.expr.free_symbols}
+    from ...engine.mna import tf_free_symbols
+
+    present = {str(x) for x in tf_free_symbols(result.tf)}
     return {n: eng(v, op_unit(n)) for n, v in vals.items() if n in present}
 
 def equivalent_lines(defs, base: bool = True, wrap: bool = False,
@@ -511,6 +638,31 @@ def numeral_tips(stories, deep=None, top: int = 5) -> dict:
                                  "attribution; the per-numeral split is "
                                  "not resolved</i>")
     return tips
+
+def for_paste(tex: str) -> str:
+    """LaTeX as it goes into a document. The renderers on screen take
+    the upright micro sign inside \\mathrm (format._ENG_PREFIX_TEX), but
+    pdflatex rejects the character: a lecturer's pasted block needed
+    hand repair (usability rerun). \\mu is italic and needs no package;
+    \\upmu would need upgreek."""
+    return tex.replace("\\mathrm{µ}", "\\mu").replace("µ", "\\mu ")
+
+
+def display_latex(result, base: bool = True,
+                  aliases: dict | None = None) -> str:
+    """The Expression pane's lines as one LaTeX align* block, each
+    aligned at its first '=': what the pane shows, ready for a paper."""
+    rows = []
+    for label, tex in _expr_lines(result, base=base, wrap=False,
+                                  aliases=aliases):
+        line = f"{label}{tex}".strip()
+        if "=" in line:
+            left, right = line.split("=", 1)
+            line = f"{left.strip()} &= {right.strip()}"
+        rows.append(line)
+    return for_paste("\\begin{align*}\n" + " \\\\\n".join(rows)
+                     + "\n\\end{align*}")
+
 
 def tf_latex(result, sig: int = SIG) -> str:
     """The expanded H(s): normalized, with coefficients rounded to `sig` digits.

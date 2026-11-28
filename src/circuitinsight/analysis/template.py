@@ -65,7 +65,7 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 import sympy as sp
 
-from ..engine.mna import MnaError, TransferFunction
+from ..engine.mna import MnaError, TransferFunction, tf_free_symbols
 from .arrange import arranged
 from .simplify import _tidy
 
@@ -101,6 +101,7 @@ class RootFormula:
     cluster: str | None = None
     cluster_of: int | None = None
     long_terms: int | None = None # expr is too long to print: its term count
+    long_bound: bool = False      # long_terms is an upper bound, not a count
     # a complex pair's damping as a formula, and how to print it
     zeta_expr: sp.Expr | None = None
     zeta_text: str | None = None
@@ -158,8 +159,9 @@ class RootFormula:
         if self.expr is None:
             return where + "  [no closed form]"
         if self.long_terms is not None:
-            return (f"{where} ~ [form of {self.long_terms} terms, too long "
-                    f"to print: see expr] {off}")
+            upto = "up to " if self.long_bound else ""
+            return (f"{where} ~ [form of {upto}{self.long_terms} terms, too "
+                    f"long to print: see expr] {off}")
         tail = reduced + ("" if self.reliable else "  [UNRELIABLE]")
         if (self.plusminus and self.partner is not None
                 and self.partner < self.index):
@@ -301,14 +303,50 @@ class TemplateForm:
         if self.gbw_hz is not None and self.gbw is not None:
             lines.append(f"GBW ~ {eng_expr_str(self.gbw)} rad/s = "
                          f"{eng(self.gbw_hz, 'Hz')} ({self.gbw_kind}, "
-                         f"{self.gbw_displacement * 100:.2g}% off)")
+                         f"{self.gbw_displacement * 100:.2g}% off)"
+                         + self._over_note())
         elif self.gbw_hz is not None:
-            lines.append(f"GBW ~ {eng(self.gbw_hz, 'Hz')} ({self.gbw_kind})")
+            lines.append(f"GBW ~ {eng(self.gbw_hz, 'Hz')} ({self.gbw_kind})"
+                         + self._over_note())
         for r in self.poles:
             lines.append("  " + r.describe())
         for r in self.zeros:
             lines.append("  " + r.describe())
+        numerals = self.numerals_line()
+        if numerals:
+            lines.append(numerals)
         return "\n".join(lines)
+
+    def _over_note(self) -> str:
+        """What a GBW from a form over its allowed error says: its
+        "% off" is against that form, not the circuit."""
+        if not getattr(self, "over_budget", False):
+            return ""
+        return (" -- from a form NOT within its allowed error: the "
+                "% off is against this form, not the circuit")
+
+    def numerals_line(self) -> str:
+        """The units of the numerals in the formulas above, found by
+        balance: a reader checking a pole's units stopped at "19.82 p",
+        which is in S², not pF (usability rerun)."""
+        from ..dimensions import RAD_S, RAD_S2, numeral_units, numerals_line
+
+        items = numeral_units(self.dc_gain, getattr(self, "dc_unit", None))
+        if self.gbw_hz is not None:
+            items += numeral_units(self.gbw, RAD_S)
+        for g in list(self.poles) + list(self.zeros):
+            if g.expr is None or g.long_terms is not None \
+                    or g.cluster is not None or g.cluster_of is not None:
+                continue
+            if g.plusminus and g.partner is not None \
+                    and g.partner < g.index:
+                continue
+            items += numeral_units(g.expr, RAD_S)
+            items += numeral_units(g.zeta_w0, RAD_S)
+            if g.legend and g.quad_b is not None:
+                items += numeral_units(g.quad_b, RAD_S)
+                items += numeral_units(g.quad_c, RAD_S2)
+        return numerals_line(items, getattr(self, "pure_notes", None))
 
 
 def _terms(expr: sp.Expr) -> list[sp.Expr]:
@@ -489,6 +527,41 @@ _CANCEL_MAX_TERMS = 5000     # ... checked only where expanding it is cheap
 
 def _n_terms(exprs) -> int:
     return sum(len(sp.Add.make_args(sp.expand(e))) for e in exprs)
+
+
+def _terms_bound(e) -> int:
+    """An upper bound on the terms of expand(e), read off the tree
+    without expanding: a sum adds its parts' bounds, a product multiplies
+    them, a power of a sum raises its bound to the exponent."""
+    if isinstance(e, sp.Add):
+        return sum(_terms_bound(a) for a in e.args)
+    if isinstance(e, sp.Mul):
+        n = 1
+        for a in e.args:
+            n *= _terms_bound(a)
+        return n
+    if isinstance(e, sp.Pow) and e.exp.is_Integer and e.exp > 0:
+        return _terms_bound(e.base) ** int(e.exp)
+    return 1
+
+
+def _long_count(exprs) -> tuple[int, bool]:
+    """(terms, is_bound) of a form too long to print: the exact count
+    when expanding is cheap, else the bound. Expanding a long root
+    formula of the five-transistor OTA's lowest-order model ran for
+    minutes inside the designer form: expand went inside a pair's
+    sqrt(b^2 - 4ac) and multiplied out the squares. A root counts as one
+    term, as the bound counts it."""
+    def opaque(e):
+        return e.replace(
+            lambda a: isinstance(a, sp.Pow) and not a.exp.is_Integer,
+            lambda a: sp.Dummy())
+
+    exprs = [opaque(sp.sympify(e)) for e in exprs]
+    bound = sum(_terms_bound(e) for e in exprs)
+    if bound <= _CANCEL_MAX_TERMS:
+        return _n_terms(exprs), False
+    return bound, True
 
 
 def _symbolic_factors(expr: sp.Expr, s: sp.Symbol) -> list[sp.Poly] | None:
@@ -1614,7 +1687,8 @@ def _rescue(tf: TransferFunction, lines: list[RootFormula], kind: str,
         if found is None and g.expr is not None:
             found = _compact(replace(g, _partner_ref=None), roots, subs, budget)
             if _too_long(found):
-                found.long_terms = _n_terms(sp.fraction(sp.together(found.expr)))
+                found.long_terms, found.long_bound = _long_count(
+                    sp.fraction(sp.together(found.expr)))
         if found is None:
             found = _cluster_form(table, mask, removed, g, roots, subs, budget)
             key = None if found is None else (found.cluster
@@ -1643,7 +1717,8 @@ def template_form(tf: TransferFunction, *, budget: float = 0.05,
     `budget` is the fractional root displacement allowed while pruning
     each formula (0.05 = the root may move 5%)."""
     subs = tf._subs_map()
-    missing = sorted(str(x) for x in (tf.expr.free_symbols - {tf.s}) - set(subs))
+    missing = sorted(str(x) for x in (tf_free_symbols(tf) - {tf.s})
+                     - set(subs))
     if missing:
         raise MnaError(f"template: no numeric value for symbols: {missing}")
 

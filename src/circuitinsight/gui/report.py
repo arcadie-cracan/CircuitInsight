@@ -69,13 +69,28 @@ class ReportMixin:
                                      f"{Path(path).name}")
 
     def copy_latex(self):
-        """Put the normalized, rounded H(s) on the clipboard as LaTeX --
-        the paper-writing verb. (The exact 60-digit form stays on the
-        Result for provenance.)"""
+        """Put the expression AS DISPLAYED on the clipboard: the lines of
+        the Expression pane -- A0, the factored N(s) and D(s), the pole
+        formulas -- in the session's aliases, as one align* block. The
+        expanded numeric polynomial it used to copy was not what the
+        pane showed and could not go into slides (usability study)."""
         if self.result is None:
             return
-        QApplication.clipboard().setText("H(s) = " + view.tf_latex(self.result))
-        self.statusBar().showMessage("H(s) copied to the clipboard as LaTeX")
+        base = not self.fullnames_chk.isChecked()
+        aliases = dict(getattr(self.controller, "sym_aliases", {}) or {})
+        QApplication.clipboard().setText(
+            view.display_latex(self.result, base=base, aliases=aliases))
+        self.statusBar().showMessage(
+            "the displayed expression copied to the clipboard as LaTeX")
+
+    def copy_latex_expanded(self):
+        """The expanded H(s), normalized and rounded, on the clipboard."""
+        if self.result is None:
+            return
+        QApplication.clipboard().setText(
+            view.for_paste("H(s) = " + view.tf_latex(self.result)))
+        self.statusBar().showMessage(
+            "the expanded H(s) copied to the clipboard as LaTeX")
 
     def export(self):
         if self.result is None:

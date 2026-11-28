@@ -398,6 +398,23 @@ def test_margin_equation_certifies_and_predicts(miller):
     # shell) and each definition line carries its anchor
     assert r"\htmlData{term=p1}" in latex[0]
     assert any(r"\htmlData{termdef=p1}" in ln for ln in latex[1:])
+    # the table form: f_u first, then one array whose degree column
+    # holds the anchor, each term's signed exact share and the folded
+    # remainder, summing to the exact PM in the bottom row; the thetas
+    # stay links
+    from circuitinsight.analysis.marginledger import (
+        margin_equation_names, margin_equation_table_latex)
+    tab = margin_equation_table_latex(eq)
+    assert tab[0].startswith("f_u") and len(tab) == 2
+    assert tab[1].startswith(r"\begin{array}{llrll}")
+    # each term carries its part of the phase lost below 180 degrees
+    assert r"\text{of the loss}" in tab[1] and r"\%" in tab[1]
+    assert rf"{eq['pm_exact_deg']:.1f}^\circ" in tab[1].split(r"\hline")[1]
+    for nm in margin_equation_names(eq):
+        assert rf"\htmlData{{term={nm}}}" in tab[1]
+    col = (180.0 + sum(t["sign"] * t["theta_exact_deg"]
+                       for t in eq["terms"]) + eq["rest_deg"])
+    assert col == pytest.approx(eq["pm_exact_deg"], abs=1e-6)
     # a named zeta, when one certifies, carries a sane value and its
     # measured error inside the gate
     for tt in eq["terms"]:
@@ -616,6 +633,46 @@ def test_miller_stb_loop_certifies():
     # the folded story stays certified
     lines = led.describe()
     assert any("PM" in ln for ln in lines[:1])
+
+
+def test_the_loop_gain_result_and_the_ledger_share_their_margins():
+    """The main window prints Result.pm_deg and the Margins bench
+    prints MarginLedger.pm_deg. They once came from two extractors, a
+    grid interpolation and the ledger's bisection, and differed in the
+    fourth decimal. The exact numeric loop gain now reads its margins
+    from the ledger's cached decomposition, so the two are one number;
+    the lazy attribution works on a copy and leaves that decomposition
+    as it was. The symbolic forms keep the grid read and say so."""
+    import pickle
+
+    from circuitinsight.analysis.tearing import (_fingerprint,
+                                                 decomposition_key)
+    from circuitinsight.session import SessionController
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        s = SessionController.open(str(FIX / "tb_ota2s_stb.cin.json"),
+                                   str(FIX / "psf_stb"))
+        r = s.loop_gain("IPRB0", [])
+        an = s._analyzer_ready()
+        fp = _fingerprint(an.primitives, an.flat.ground)
+        dec = s._tear_cache[decomposition_key(fp, "IPRB0")]
+        assert not any(e.root_sens for e in dec.entries)
+        led = s.margin_ledger("IPRB0")["ledger"]
+    assert r.pm_deg == led.pm_deg and r.gm_db == led.gm_db
+    assert r.pm_freq_hz == led.f_unity_hz
+    assert r.gm_freq_hz == led.f_180_hz
+    assert r.stability_verdict == led.stability["verdict"]
+    assert any("Explain the margins shows" in d for d in r.details)
+    # the attribution filled a copy, not the decomposition
+    assert any(e.root_sens for e in led.entries)
+    assert not any(e.root_sens for e in dec.entries)
+    assert pickle.loads(pickle.dumps(r)).pm_deg == r.pm_deg
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        rs = s.loop_gain("IPRB0", [], form="simplified")
+    assert any("interpolated linearly" in d for d in rs.details)
 
 
 def test_the_probe_row_survives_the_level_two_search():

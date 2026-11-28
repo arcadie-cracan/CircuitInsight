@@ -686,7 +686,7 @@ def _unity_rhp(tf: TransferFunction) -> tuple[int, list]:
     pair in the right half-plane)."""
     import dataclasses
 
-    from .marginledger import stability_certificate
+    from .stability import stability_certificate
 
     try:
         roots = [complex(x) for x in list(tf.poles()) + list(tf.zeros())]

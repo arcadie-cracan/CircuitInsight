@@ -18,6 +18,7 @@ import math
 import os
 import types
 from dataclasses import dataclass, field
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
@@ -29,9 +30,21 @@ from .units import db, eng
 
 __all__ = ["SessionController", "Result", "DeviceInfo", "SolveTooLarge"]
 
-# Above this symbol-space size a fully symbolic (keep=ALL) determinant is
-# hopeless. The 5T OTA -- a 13-device circuit -- already sits at 2.8e14.
+# Above this symbol-space size a fully symbolic (keep=ALL) determinant on
+# the fraction-field path, the one left when the expansion by minors
+# declines the matrix, is hopeless. The 5T OTA -- a 13-device circuit --
+# sits at 2.8e14; the expansion solves it in a fraction of a second.
 _SYMBOLIC_GRID_LIMIT = 1e6
+
+
+def _expansion_seconds(est) -> float | None:
+    """What a fully symbolic solve on the expansion by minors costs a
+    session: the solve, then the reading of its answer that every Result
+    does (SolveEstimate.convert_s). None when the expansion declines the
+    matrix, a path no model prices."""
+    if est.path != "expand" or est.seconds is None:
+        return None
+    return est.seconds + (est.convert_s or 0.0)
 
 
 @dataclass
@@ -48,8 +61,9 @@ class SolveTooLarge(RuntimeError):
 
 @dataclass
 class Result:
-    """Everything a front end needs to render one solve. Plain data — no Qt,
-    no sympy required to *display* it (LaTeX is pre-rendered to strings)."""
+    """Everything a front end needs to render one solve. Plain data, no Qt.
+    The exact LaTeX of H(s) and of its dc gain is rendered when it is first
+    read: on a large answer it costs more than the solve."""
     inp: str
     out: str
     keep: object                # ALL = fully symbolic; [] = numeric
@@ -59,9 +73,6 @@ class Result:
     poles_hz: np.ndarray            # complex, ascending |.|, in Hz
     zeros_hz: np.ndarray
     n_terms: int                    # symbolic complexity (num+den monomials)
-    # symbolic, pre-rendered
-    tf_latex: str
-    dc_gain_latex: str
     # Bode data
     freqs: np.ndarray               # Hz
     h: np.ndarray                   # complex TF over freqs
@@ -73,6 +84,11 @@ class Result:
     qty: str = "AV"
     # advisories (pole separation, RHP zeros, missing reference, ...)
     warnings: list[str] = field(default_factory=list)
+    # advisories about the circuit or the run, not faults of the result:
+    # the Summary lists them, the warning strip does not (usability
+    # study: "poles not well separated" on nearly every result, Exact
+    # included, taught users to ignore the strip)
+    notes: list[str] = field(default_factory=list)
     # the underlying TransferFunction, opaque to UIs (simplification, export)
     tf: object = None
     # set by simplify(); None/False for a plain solve
@@ -138,12 +154,407 @@ class Result:
     certificate: object = None
     # lowest-order: the DC-gain coefficient divided out (1.0 = none)
     snap_factor: float = 1.0
+    # lowest-order loop gain: the reactances set to zero before T was
+    # solved, so an explanation of its numerals reads the same model
+    zeroed: tuple = ()
+    # the reactances a lowest-order model keeps (criteria._kept_names): the
+    # Summary names those that appear as numbers, not letters
+    reactances_kept: tuple = ()
+    # what the result describes: "closed loop through IPRB0", or the cut
+    # made by opening the loop at a probe; empty without a probe
+    loop_state: str = ""
+    # the 0 V sources the solve opened for signals, as passed to opened=
+    # (a name, a list, or {name: net}); None for the closed loop. What
+    # compares this result with the imported circuit must open the same
+    # loop: the approximations record measured an open-loop result at
+    # 79 dB against the closed loop at -6 dB and reported 70x the
+    # allowed error
+    opened: object = None
+    # a reduced model with a right-half-plane pole the full model lacks:
+    # its step and its stability say nothing about the circuit
+    unstable_model: bool = False
+    # the lowest pole's formula, in one plain sentence, when it has none
+    formula_note: str = ""
+    # a transfer from a supply source: the headline reads its rejection
+    from_supply: bool = False
+    # lowest-order: the coefficient simplification's allowance, as a
+    # multiple of the collapse budgets, and the looser allowances it
+    # measured, ((allowance, n_terms, error in the criterion's units),
+    # ...), each with fewer terms over the budget
+    simplify_share: float | None = None
+    simplify_options: tuple = ()
+
+    @cached_property
+    def tf_latex(self) -> str:
+        return sp.latex(self.tf.expr)
+
+    @cached_property
+    def dc_gain_latex(self) -> str:
+        return sp.latex(self.tf.dc_gain())
+
+
+def _poly_terms(poly: sp.Poly) -> int:
+    """Monomials of a Poly once its coefficients are expanded. Over a
+    polynomial domain each coefficient is already a sum of distinct
+    monomials, so it is counted without turning it into an expression."""
+    if poly.domain.is_PolynomialRing:
+        return sum(map(len, poly.rep.to_list())) or 1
+    return sum(len(sp.Add.make_args(sp.expand(c))) for _, c in poly.terms())
+
+
+
+def _reduction_err(red) -> float:
+    """The reduction's own final error, in its criterion's units."""
+    return float(red.errors_db[-1]) if red.errors_db else \
+        float(red.baseline_db)
+
+
+#: under an order cap the reduction may already miss the budget; the
+#: coefficient simplification may then add this share of the score the
+#: form already carries, the same allowance the snap gets
+_OVER_BUDGET_SHARE = 0.05
+
+
+def _collapse_share(crit, red, mag, phase):
+    """(mag_db, phase_deg) the coefficient simplification may spend after
+    the reduction: what the reduction left of the budget, as a share of
+    the collapse budgets. Magnitude in dB and phase add point by point
+    when two approximations are chained, so the displayed form stays
+    within the contract the reduction met. Before this split the
+    simplification got the whole budget again, and on the Miller bench a
+    1 dB contract met at 0.87 dB displayed 1.22 dB."""
+    frac = _share_fraction(crit, red)
+    return mag * frac, phase * frac
+
+
+#: allowances the coefficient simplification tries beyond the share the
+#: reduction left, added to that share, and fixed rungs as multiples of
+#: the collapse budgets; the result keeps the fewest-terms form whose
+#: measured error stays within the contract, and offers the others
+_SHARE_STEPS = (0.1, 0.25, 0.5)
+_SHARE_RUNGS = (1.0, 1.5, 2.0)
+
+
+@dataclass
+class _Simplification:
+    share: float            # the allowance taken, x the collapse budgets
+    n_terms: int
+    err: float | None       # displayed error before the snap, crit units
+    limit: float            # the error the choice had to stay within
+    options: tuple          # ((share, n_terms, err), ...): fewer terms,
+                            # over the limit -- the suggestions
+
+
+def _share_fraction(crit, red) -> float:
+    rc = getattr(red, "criterion", None) or crit
+    s = _reduction_err(red) / rc.tol if rc.tol else 0.0
+    if not np.isfinite(s):
+        return 1.0
+    frac = 1.0 - s if s < 1.0 else _OVER_BUDGET_SHARE * s
+    return min(max(frac, 0.0), 1.0)
+
+
+def _simplify_on_budget(H, crit, red, mag, phase, fmin, fmax,
+                        share=None):
+    """The coefficient simplification, chosen by measurement: every
+    allowance on a short ladder is tried on the reduced form, and the
+    form kept is the one with the fewest terms whose error against the
+    full response, measured on the reduction's band, stays within the
+    contract -- or within the score the form already carries plus a few
+    percent, under an order cap. The two errors do not simply add: on
+    the folded cascode a looser allowance gave 32 terms at 0.74x the
+    budget where the remaining share alone gave 46 terms at 0.98x. The
+    rungs with fewer terms over the limit are returned as suggestions.
+    The choice never exceeds 1x the collapse budgets, the allowance the
+    caller asked for: the band measure does not see below fmin, and on
+    the Miller bench a 1.5x rung met a 0.35 dB contract in band while
+    moving the DC gain by 1.1 dB. The rungs above 1x are suggestions
+    only. A rung the simplification cannot verify, such as an allowance
+    near zero, drops out. `share` forces one allowance. Returns
+    (tf, _Simplification)."""
+    rc = getattr(red, "criterion", None) or crit
+    s = _reduction_err(red) / rc.tol if rc.tol else 0.0
+    limit = rc.tol * (1.0 if not s >= 1.0
+                      else s * (1.0 + _OVER_BUDGET_SHARE))
+    base = _share_fraction(crit, red)
+    if share is not None:
+        rungs = [float(share)]
+    else:
+        rungs = sorted({round(f, 9) for f in
+                        [base] + [base + d for d in _SHARE_STEPS]
+                        + [g for g in _SHARE_RUNGS if g > base]})
+    from .engine.mna import MnaError
+
+    trials, failure = [], None
+    for f in rungs:
+        try:
+            Hs = H.simplify(mag_tol_db=mag * f, phase_tol_deg=phase * f,
+                            fmin=fmin, fmax=fmax)
+        except MnaError as exc:
+            failure = exc
+            continue
+        trials.append((f, _n_terms(Hs), _displayed_err(Hs, crit, red),
+                       Hs))
+
+    def err_of(t):
+        return math.inf if t[2] is None else t[2]
+
+    eligible = [t for t in trials
+                if share is not None or t[0] <= 1.0 + 1e-9]
+    if not eligible:
+        raise failure or MnaError("simplify: no allowance could be "
+                                  "verified")
+    ok = [t for t in eligible if err_of(t) <= limit * (1 + 1e-9)]
+    if share is not None:
+        chosen = eligible[0]
+    elif ok:
+        chosen = min(ok, key=lambda t: (t[1], err_of(t)))
+    else:
+        chosen = min(eligible, key=lambda t: (err_of(t), t[1]))
+    best = {}
+    for t in trials:
+        if t[1] < chosen[1] and (t[1] not in best
+                                 or err_of(t) < err_of(best[t[1]])):
+            best[t[1]] = t
+    # only the options that buy something: each with less error than
+    # every option that has fewer terms still
+    front, floor = [], math.inf
+    for t in sorted(best.values(), key=lambda t: t[1]):
+        if err_of(t) < floor:
+            front.append(t)
+            floor = err_of(t)
+    options = tuple((t[0], t[1], t[2])
+                    for t in sorted(front, key=lambda t: -t[1]))
+    return chosen[3], _Simplification(share=chosen[0], n_terms=chosen[1],
+                                      err=chosen[2], limit=limit,
+                                      options=options)
+
+
+def _reactances_kept(red) -> tuple:
+    """The reactances a reduced model keeps, by symbol name."""
+    try:
+        from .analysis.criteria import _kept_names
+        return tuple(_kept_names(red))
+    except Exception:                             # noqa: BLE001
+        return ()
+
+
+def _band_reference(red, full_result):
+    """(criterion, freqs, h_full) the reduction scored against: its own
+    criterion object, which carries the floor and phase settings the
+    session's copy may lack, its band grid and its full response.
+    full_result() supplies the reference only where the reduction kept
+    none."""
+    rc = getattr(red, "criterion", None)
+    freqs, h_full = red.freqs, getattr(red, "h_full", None)
+    if h_full is None:
+        full = full_result()
+        freqs, h_full = full.freqs, full.h
+    return rc, np.asarray(freqs, dtype=float), np.asarray(h_full)
+
+
+def _displayed_err(tf, crit, red, full_result=None) -> float | None:
+    """The DISPLAYED form's error on the reduction's band against the
+    full response, in the criterion's units: the figure a result
+    reports. The reduction's own error leaves out what the coefficient
+    simplification and the snap drop afterwards, which on the Miller
+    bench took a 0.87 dB reduction to 1.22 dB on screen. None when the
+    form cannot be evaluated there."""
+    try:
+        rc, f, h_full = _band_reference(red, full_result)
+        rc = rc or crit
+        ev = getattr(tf, "numeric_min", None) or tf.numeric
+        got = float(rc.score(f, h_full, np.asarray(ev(f)))) * rc.tol
+    except Exception:                             # noqa: BLE001
+        return None
+    return got if np.isfinite(got) else None
+
+
+def _displayed_db(tf, red, full_result=None) -> float | None:
+    """The displayed form's worst gain error in dB on the reduction's
+    band against the full response. None when it cannot be evaluated."""
+    try:
+        _rc, f, h_full = _band_reference(red, full_result)
+        ev = getattr(tf, "numeric_min", None) or tf.numeric
+        h = np.asarray(ev(f))
+        ok = np.isfinite(h) & np.isfinite(h_full) & (np.abs(h_full) > 0) \
+            & (np.abs(h) > 0)
+        if not ok.any():
+            return None
+        got = float(np.max(np.abs(20 * np.log10(np.abs(h[ok])
+                                                 / np.abs(h_full[ok])))))
+    except Exception:                             # noqa: BLE001
+        return None
+    return got if np.isfinite(got) else None
+
+
+def _fallback_db(crit, tf, red, simp_db, full_result=None) -> float:
+    """The dB figure a criterion without its own dB reports: for the
+    Stability strategy the displayed form's measured gain error against
+    the full model. The coefficient simplification's error against the
+    reduced model stood there, 0.36 dB beside a model that missed a
+    9.6 dB closed-loop peak by 41 dB."""
+    if getattr(crit, "name", "") != "stability":
+        return simp_db
+    got = _displayed_db(tf, red, full_result)
+    return simp_db if got is None else got
+
+
+STABILITY_NO_LOOP = (
+    "the Stability strategy compares phase and gain margins, which "
+    "belong to a loop gain; {what}, so its 'margins' are read where "
+    "|H| happens to cross 0 dB and the score says nothing about "
+    "stability: use the Loop-gain tool, or open the loop")
+
+
+def _snap_on_band(Hs, crit, red, full_result):
+    """The coefficient snap, judged on the contract's band: the grid and
+    the full response the reduction scored against, not the default
+    grid of a plain solve, which can miss the band and accept a snap
+    that moves the in-band gain by 6 dB. Returns (tf, factor, err_db,
+    band_err, red_err): band_err is the displayed form's measured error
+    on the band, red_err the reduction's own, both in the criterion's
+    units; band_err falls back to red_err when the form cannot be
+    evaluated."""
+    from .analysis.simplify import snap_unity
+
+    red_err = _reduction_err(red)
+    rc, freqs, h_full = _band_reference(red, full_result)
+    Hs, snap_k, snap_err = snap_unity(Hs, rc or crit, freqs, h_full)
+    got = _displayed_err(Hs, crit, red, full_result)
+    return Hs, snap_k, snap_err, (red_err if got is None else got), red_err
+
+
+def _note_displayed(r, crit, red, band_err, red_err, simp=None):
+    """Say in the Summary what the reduction reached and what the
+    displayed form measures, which simplification allowance was taken
+    and what the looser ones would give, and flag in the headline a form
+    that the coefficient simplification took over a budget the
+    reduction met."""
+    def fmt(x):
+        if x is None:
+            return "an error that could not be measured"
+        score, unit, _ = crit.score_fields(x, x)
+        if score is None:
+            return f"{x:.3g} dB"
+        if unit == "fraction":
+            return f"{x:.1%}"
+        return f"{x:.3g}× the allowed error"
+
+    ticked = list(getattr(red, "ticked", None) or ())
+    cap = getattr(getattr(red, "criterion", None), "cap", None)
+    if ticked and cap is not None and len(ticked) >= cap:
+        r.details.append(
+            f"the ticked reactances alone, {len(ticked)}, "
+            f"{'fill' if len(ticked) == cap else 'exceed'} the reactance "
+            f"limit of {cap}: the reduction could add none of its own; "
+            f"untick a capacitance to let it choose")
+    if simp is not None:
+        r.simplify_share = float(simp.share)
+        r.simplify_options = tuple(simp.options)
+        r.details.append(
+            f"coefficient simplification: given {simp.share:.2g}× "
+            f"the allowed error, {simp.n_terms} terms at "
+            f"{fmt(simp.err)}, the fewest terms within {fmt(simp.limit)}")
+        if simp.options:
+            r.details.append(
+                "fewer terms at a larger error: " + "; ".join(
+                    f"{n} terms at {fmt(e)}, given {f:.2g}×"
+                    for f, n, e in simp.options))
+
+    if abs(band_err - red_err) > 0.01 * max(abs(red_err), crit.tol):
+        r.details.append(
+            f"measured on the displayed form: {fmt(band_err)}; the "
+            f"reduction alone reached {fmt(red_err)}; the difference is "
+            f"the coefficient simplification")
+    if red.met and band_err > crit.tol * (1 + 1e-9) and r.warnings:
+        head = r.warnings[0]
+        tail = " (details in Summary)"
+        if head.endswith(tail):
+            head = head[:-len(tail)]
+        r.warnings[0] = (head + " — ALLOWED ERROR NOT MET once the coefficients "
+                         "are simplified" + tail)
+
+def _flag_unstable_model(r, full_result) -> None:
+    """Flag a reduced model that grew a right-half-plane pole the full
+    model does not have: the status and the strip say so first. The
+    usability study met one presented as "LOWERED to 3 poles, within
+    0.97 dB" while the Summary said its step does not settle."""
+    rhp = [p for p in np.atleast_1d(r.poles_hz) if np.real(p) > 0]
+    if not rhp:
+        return
+    try:
+        full_rhp = [p for p in full_result().poles_hz if np.real(p) > 0]
+    except Exception:                                 # noqa: BLE001
+        full_rhp = []
+    if len(full_rhp) >= len(rhp):
+        return
+    from .units import eng
+
+    r.unstable_model = True
+    where = ", ".join(eng(abs(p), "Hz") for p in rhp[:3])
+    r.warnings.insert(
+        0, f"UNSTABLE MODEL: the reduced model has a right-half-plane "
+           f"pole at {where} that the full model does not have; its step "
+           f"and stability readings do not describe the circuit -- raise "
+           f"the reactance limit or narrow the band")
+
+
+def _auto_fmin(tf, fmin: float = 1e3, floor: float = 1e-2) -> float:
+    """The plot's low edge for an exact result: a decade under its
+    lowest nonzero pole or zero when that lies below fmin, never under
+    floor. The fixed 1 kHz edge hid the supply transfer's 50 Hz zero
+    while the status line quoted the DC value (usability study)."""
+    try:
+        roots = [abs(complex(r)) for r in list(tf.poles()) + list(tf.zeros())]
+    except Exception:                                 # noqa: BLE001
+        return fmin
+    roots = [r for r in roots if r > 0 and np.isfinite(r)]
+    if not roots:
+        return fmin
+    lo = 0.1 * min(roots)
+    if lo >= fmin:
+        return fmin
+    return max(floor, 10.0 ** np.floor(np.log10(lo)))
+
+
+def _formula_note(form, reduced: bool = False) -> str:
+    """One plain sentence on the lowest pole's formula for the headline:
+    why there is none, and what gives one. The usability study met "root
+    of a polynomial of 126 terms, too long to print" where a student
+    expected gm/(A·C)."""
+    poles = list(getattr(form, "poles", []) or [])
+    if not poles:
+        return ""
+    p = poles[0]
+    coupled = (getattr(p, "cluster", None) is not None
+               or getattr(p, "cluster_of", None) is not None)
+    if getattr(p, "expr", None) is not None and not coupled \
+            and getattr(p, "long_terms", None) is None:
+        return ""
+    if coupled:
+        pair = (" -- it is one of a complex pair, which a single-pole "
+                "hand model does not describe"
+                if getattr(p, "damping", None) is not None else "")
+        why = (f"the lowest pole has no formula of its own: it is set by "
+               f"its neighbours together, through one polynomial{pair}")
+    elif getattr(p, "long_terms", None) is not None:
+        upto = "up to " if getattr(p, "long_bound", False) else ""
+        why = (f"the lowest pole's formula runs to {upto}{p.long_terms} "
+               f"terms")
+    else:
+        why = "the lowest pole has no closed form"
+    if reduced:
+        return (why + "; a lower reactance limit, or fewer ticked symbols, "
+                "gives a smaller model")
+    return (why + "; Simplified · lowest order, with only the symbols you "
+            "want to see ticked, gives a hand-sized model")
 
 
 def _n_terms(tf) -> int:
-    num, den = tf.num_den
-    return sum(len(sp.Add.make_args(sp.expand(c)))
-               for poly in (num, den) for _, c in poly.terms())
+    # a direct solve's ring form counts its terms without num_den
+    n = tf.n_terms() if hasattr(tf, "n_terms") else None
+    return sum(map(_poly_terms, tf.num_den)) if n is None else n
 
 
 
@@ -158,12 +569,21 @@ def _numeric_dc(tf) -> complex:
 #: automatically up to this order; past it the symbolic Hurwitz
 #: determinants cost more than a solve should spend unasked
 HURWITZ_AUTO_ORDER = 6
+#: ...and up to this size of the largest Hurwitz determinant, before it
+#: cancels (analysis.hurwitz.hurwitz_cost). The conditions are sympy
+#: determinants of the coefficients; on the Miller bench they took 5 s
+#: at this size and 83 s at 1.2e6, behind a loop gain solved in under a
+#: second (usability study: the default ten ticks ran for twenty minutes
+#: under the "combining" label, against a 3 s estimate)
+HURWITZ_AUTO_COST = 3e4
 
 
 def _kept_symbols(tf) -> list[str]:
     """The symbol names still symbolic in `tf`, in its own order. These
     are sanitized names: a keep entry 'I0.Cc' is 'I0_Cc' here."""
-    free = tf.expr.free_symbols
+    from .engine.mna import tf_free_symbols
+
+    free = tf_free_symbols(tf)
     return [n for n, sym in tf.symbols.items() if sym in free]
 
 
@@ -190,12 +610,44 @@ def _hurwitz_for(tf):
         return None, (f"stability conditions not computed: order {order} "
                       f"is past {HURWITZ_AUTO_ORDER}; keep fewer reactances, "
                       f"or find the boundary along one symbol")
-    from .analysis.hurwitz import hurwitz_conditions
+    from .analysis.hurwitz import hurwitz_conditions, hurwitz_cost
 
     try:
+        cost, largest = hurwitz_cost(tf)
+        if cost > HURWITZ_AUTO_COST:
+            return None, (
+                f"stability conditions not computed: the characteristic "
+                f"polynomial's coefficients run to {largest} terms, and "
+                f"its largest Hurwitz determinant would take minutes to "
+                f"state; keep fewer symbols, or find the boundary along "
+                f"one symbol")
         return hurwitz_conditions(tf), None
     except Exception as exc:                          # noqa: BLE001
         return None, f"stability conditions not computed: {exc}"
+
+
+def _compensated_primitives(prims, ground, comp: dict) -> list:
+    """`prims` with the applied compensation: the instances in
+    comp["removed"] deleted, each branch of comp["branches"] added as a
+    capacitor, or a resistor and a capacitor in series through an
+    internal node, between its two nets (None is ground)."""
+    from .engine.primitives import Primitive
+
+    gone = set(comp.get("removed", ()))
+    out = [p for p in prims if p.inst not in gone]
+    gnd = ground[0]
+    for b in comp.get("branches", ()):
+        name, na, nb = b["name"], b["node_a"], b["node_b"] or gnd
+        if b.get("R"):
+            mid = f"{name}#m"
+            out.append(Primitive(f"R{name}", "", "r", (na, mid),
+                                 float(b["R"])))
+            out.append(Primitive(f"C{name}", "", "c", (mid, nb),
+                                 float(b["C"])))
+        else:
+            out.append(Primitive(f"C{name}", "", "c", (na, nb),
+                                 float(b["C"])))
+    return out
 
 
 def _significance_floors(by_inst: dict) -> dict:
@@ -243,6 +695,9 @@ class SessionController:
         self.cap_model: str = "lumped"   # see open(cap_model=...)
         self.mos_model: str = "separate"  # see open(mos_model=...)
         self._reduction: dict | None = None   # apply_reduction state
+        # apply_compensation state: branches added to the working
+        # circuit and existing instances removed from it
+        self._compensation: dict | None = None
         # matched-value policy: how a group's shared symbols get their
         # numeric values. Default "weighted" -- the band-sensitivity-weighted
         # mean, which found the load-bearing member on BOTH benches
@@ -388,6 +843,24 @@ class SessionController:
     def sources(self) -> list[str]:
         return [d.name for d in self._run.flat.devices
                 if d.device_type in ("vsource", "isource")]
+
+    #: net-name fragments that mark a supply rail
+    _SUPPLY_NETS = ("vdd", "vcc", "vss", "vee", "avdd", "dvdd", "vsup",
+                    "supply", "vpwr")
+
+    def supply_sources(self) -> list[str]:
+        """The voltage sources that feed a supply rail: a terminal net
+        named as a rail (vdd, vcc, vss, vsup, ...). A transfer from one
+        is a supply rejection, which the Summary names as such."""
+        out = []
+        for d in self.devices:
+            if d.device_type != "vsource":
+                continue
+            nets = [str(n).lower().rstrip("!") for n in
+                    (d.terminals or {}).values()]
+            if any(any(k in n for k in self._SUPPLY_NETS) for n in nets):
+                out.append(d.name)
+        return out
 
     def input_ports(self) -> list[str]:
         """Candidate inputs: excited sources first (nonzero AC magnitude), then
@@ -888,6 +1361,11 @@ class SessionController:
             an.primitives = self._reduced_primitives(
                 an, self._reduction["nodes"],
                 self._reduction.get("removals", ()))
+        if self._compensation is not None:
+            # the applied compensation is session state too, re-applied
+            # on every rebuild, after the reduction it was sized on
+            an.primitives = _compensated_primitives(
+                an.primitives, an.flat.ground, self._compensation)
         return an, orig
 
     def _analyzer_ready(self):
@@ -897,16 +1375,20 @@ class SessionController:
         return self._analyzer
 
     # --------------------------------------------------------------- planning
-    def estimate(self, inp: str, out: str, keep=ALL):
-        """SolveEstimate for tf(inp, out, keep) — gate a solve on predicted cost."""
-        return self._analyzer_ready().estimate_solve_time(inp, out, keep)
+    def estimate(self, inp: str, out: str, keep=ALL, opened=None):
+        """SolveEstimate for tf(inp, out, keep) — gate a solve on predicted
+        cost; `opened` prices the circuit with that probe cut."""
+        return self._analyzer_for(opened).estimate_solve_time(inp, out,
+                                                              keep)
 
     def estimate_loop(self, probe: str, keep=()):
         """SolveEstimate for loop_gain(probe, keep): the Tian hybrid is
-        FOUR rational solves on the probe system, so the estimate is
-        one solve's with n_dets and seconds scaled by 4. The keep
-        plan budgets the TRANSFER solve; this is what the same ticks
-        actually cost at the probe."""
+        one solve of four determinants of the probe system (det A, two
+        cofactors and a second-order minor), where a transfer solves two
+        (det A and one cofactor), so the estimate is one solve's with
+        n_dets and seconds scaled by 2. The keep plan budgets the
+        TRANSFER solve; this is what the same ticks cost at the
+        probe."""
         import dataclasses
 
         from .analysis.loopgain import _probe_nodes
@@ -916,8 +1398,8 @@ class SessionController:
         p, _q = _probe_nodes(system, probe)
         est = an.estimate_solve_time(probe, system.unknowns[p], keep)
         return dataclasses.replace(
-            est, n_dets=est.n_dets * 4,
-            seconds=(est.seconds * 4 if est.seconds is not None
+            est, n_dets=est.n_dets * 2,
+            seconds=(est.seconds * 2 if est.seconds is not None
                      else None))
 
     def estimate_z(self, spec, keep=()):
@@ -930,10 +1412,12 @@ class SessionController:
 
     def _guard_loop_cost(self, probe, keep, max_seconds) -> None:
         """The loop-gain twin of _guard_cost: ticks budgeted for the
-        transfer can cost ~4x at the probe (field report: a fast
+        transfer can cost ~2x at the probe (field report: a fast
         machine's auto plan froze the bench for minutes -- the plan
-        gates tf(), nothing gated T). ALL is refused on grid size; a
-        hybrid is gated only when a budget is given."""
+        gates tf(), nothing gated T). ALL on the expansion by minors is
+        priced and gated like a hybrid; ALL whose plan the expansion
+        declines is refused on grid size; a hybrid is gated only when
+        a budget is given."""
         keep = norm_keep_list(keep)
         if max_seconds is None and not is_all(keep):
             return
@@ -944,25 +1428,36 @@ class SessionController:
         except Exception:
             return                      # an estimate is a courtesy
         if is_all(keep):
+            secs = _expansion_seconds(est)
+            if secs is not None:
+                if max_seconds is None or secs <= max_seconds:
+                    return
+                raise SolveTooLarge(
+                    f"loop gain at {probe}, fully symbolic (keep=ALL): "
+                    f"estimated {secs:.0f} s for the expansion by minors "
+                    f"and the reading of its ~{est.terms:.3g} terms, over "
+                    f"the {max_seconds:.0f} s budget.\nTick a keep set, "
+                    f"keep=[] for a numeric T, or pass max_seconds=None "
+                    f"to insist.")
             if est.grid_size <= _SYMBOLIC_GRID_LIMIT:
                 return
             raise SolveTooLarge(
                 f"loop gain at {probe}, fully symbolic (keep=ALL): "
                 f"{len(est.kept_names)} symbols, symbol space "
-                f"{est.grid_size:.3g}. The symbolic determinant is "
-                f"intractable at this size — it will not finish.\n"
-                f"Tick a keep set, keep=[] for a numeric T, or "
-                f"max_seconds=None to insist.")
+                f"{est.grid_size:.3g}, and the expansion by minors "
+                f"declines this matrix. The fraction-field determinant "
+                f"left does not finish at this size.\n"
+                f"Tick a keep set, or keep=[] for a numeric T.")
         if est.seconds is None or est.seconds <= max_seconds:
             return
         raise SolveTooLarge(
             f"loop gain at {probe}, keep={list(keep)}: estimated "
-            f"{est.seconds:.0f} s for the Tian hybrid (four rational "
-            f"solves, grid {est.grid_size:,}), over the "
-            f"{max_seconds:.0f} s budget.\nThe keep plan budgeted the "
-            f"TRANSFER solve — T costs ~4x with the same ticks. Untick "
-            f"symbols, solve numeric (no ticks), or pass "
-            f"max_seconds=None to insist.")
+            f"{est.seconds:.0f} s for the Tian hybrid (four "
+            f"determinants in one solve, grid {est.grid_size:,}), over "
+            f"the {max_seconds:.0f} s budget.\nThe keep plan budgeted "
+            f"the TRANSFER solve — T costs ~2x with the same ticks. "
+            f"Untick symbols, solve numeric (no ticks), choose the "
+            f"lowest order, or pass max_seconds=None to insist.")
 
     #: the most symbols a suggested keep set holds: the what-if bench
     #: hangs a slider on each kept symbol and takes twelve at most
@@ -970,14 +1465,27 @@ class SessionController:
     #: below that; the expansion by minors does not.
     SUGGEST_MAX_KEEP = 12
 
-    def suggest_keep(self, inp: str, out: str, budget_s: float):
+    def suggest_keep(self, inp: str, out: str, budget_s: float,
+                     probe: str | None = None, opened=None):
         """Largest band-ranked keep-set whose solve fits `budget_s` and
         whose answer the template and the what-if sliders can still
         take: at most SUGGEST_MAX_KEEP symbols and TEMPLATE_MAX_TERMS
-        terms (KeepPlan)."""
-        return self._analyzer_ready().plan_keep(
+        terms (KeepPlan). With `probe` the ticks are ranked on the
+        transfer and priced as the loop gain at that probe, the solve a
+        session opened on its stb probe runs first. `opened` ranks and
+        prices the circuit with that probe cut, as the solve reads it."""
+        price = ((lambda keep: self.estimate_loop(probe, keep))
+                 if probe else None)
+        return self._analyzer_for(opened).plan_keep(
             inp, out, budget_s, max_keep=self.SUGGEST_MAX_KEEP,
-            max_terms=self.TEMPLATE_MAX_TERMS)
+            max_terms=self.TEMPLATE_MAX_TERMS, price=price)
+
+    def reactive_symbols(self) -> list[str]:
+        """The symbols of the working model that are reactances: the ones
+        a lowest-order solve chooses among, and keeps when ticked."""
+        from .analysis.sensitivity import _reactive_symbols
+
+        return sorted(_reactive_symbols(self._analyzer_ready()))
 
     # ------------------------------------------------------------------ solve
     def _input_net(self, inp: str) -> str | None:
@@ -1051,6 +1559,37 @@ class SessionController:
         return LoopGainUpdater(system, probe,
                                np.geomspace(1.0, 1e10, n_freqs))
 
+    def gft_suggested_ref(self, probe: str) -> str | None:
+        """The GFT error reference the circuit suggests for `probe`: the
+        control terminal of the transistor paired with the one the probe
+        drives -- same device type, sharing its source or emitter off
+        ground. For a follower with the probe in the feedback wire that
+        is the error amplifier's other input. None when no such pair
+        exists; the user then chooses."""
+        devs = list(self._run.flat.devices)
+        pr = next((d for d in devs if d.name == probe), None)
+        if pr is None:
+            return None
+        sides = set(pr.terminals.values())
+        gnd = set(self._run.flat.ground)
+        for net in pr.terminals.values():
+            for d in devs:
+                for ck, sk in (("g", "s"), ("b", "e")):
+                    if d.terminals.get(ck) != net:
+                        continue
+                    tail = d.terminals.get(sk)
+                    if tail is None or tail in gnd:
+                        continue
+                    for o in devs:
+                        other = o.terminals.get(ck)
+                        if (o is not d and o.device_type == d.device_type
+                                and o.terminals.get(sk) == tail
+                                and other is not None
+                                and other not in sides
+                                and other not in gnd):
+                            return other
+        return None
+
     def gft_quartet(self, probe: str, inp: str, out: str, ref: str,
                     c: int, reduce_kw=None) -> dict:
         """The GFT bench's quartet payload (H, Hinf, loop, feedthrough
@@ -1069,6 +1608,20 @@ class SessionController:
         an = self._analyzer_ready()
         sys_in = an.system(inp)
         sys_pr = an.system(probe)
+        # the reference on a probe terminal leaves the quartet undefined:
+        # the null row V(ref) + c V(p) vanishes, or T divides by zero.
+        # The GUI's first net was vout, which is the probe's own node on
+        # a follower, and Solve failed with "Singular matrix"
+        ip0, iq0, _ib0 = _probe_indices(sys_pr, probe)
+        if nested_gft._node(sys_pr, ref) in (ip0, iq0):
+            from .engine.mna import MnaError
+
+            hint = self.gft_suggested_ref(probe)
+            raise MnaError(
+                f"GFT: the error reference {ref} is a terminal of the "
+                f"probe {probe}; choose the node the loop compares the "
+                f"fed-back signal with, the other input of the error "
+                f"amplifier" + (f", here {hint}" if hint else ""))
         headline = None
         if reduce_kw is not None:
             from .analysis.criteria import make_criterion
@@ -1318,13 +1871,14 @@ class SessionController:
         zeros = tf.zeros()
 
         warns: list[str] = []
+        notes: list[str] = []
         ap = np.sort(np.abs(poles))
         if ap.size >= 2 and ap[0] > 0 and ap[1] / ap[0] < 10:
-            warns.append(
-                f"poles not well separated ({ap[1] / ap[0]:.1f}x): a "
-                f"dominant-pole approximation is questionable")
+            notes.append(
+                f"the two lowest poles are only {ap[1] / ap[0]:.1f}x "
+                f"apart, so a single-pole hand model will not hold")
         if np.any(np.real(zeros) > 0):
-            warns.append("right-half-plane zero present (excess phase lag)")
+            notes.append("a right-half-plane zero adds phase lag")
 
         h_ref = ref_label = None
         if reference:
@@ -1336,7 +1890,8 @@ class SessionController:
                 h_ref = np.asarray(packed[0])
                 ref_label = packed[1]
             else:
-                warns.append("no AC reference in this run (model only)")
+                notes.append("no simulator AC curve for this transfer in "
+                             "the run: the plot shows the model alone")
 
         return Result(
             # None records "fully symbolic" — distinct from [] (fully numeric).
@@ -1347,12 +1902,18 @@ class SessionController:
             qty=self._tf_quantity(inp, out),
             dc_gain=dc, dc_gain_db=dc_db,
             poles_hz=poles, zeros_hz=zeros, n_terms=_n_terms(tf),
-            tf_latex=sp.latex(tf.expr),
-            dc_gain_latex=sp.latex(tf.dc_gain()),
             freqs=freqs, h=h, h_ref=h_ref, ref_label=ref_label,
-            warnings=warns, tf=tf,
+            warnings=warns, notes=notes, tf=tf,
             circuit_state=self.circuit_state,
+            loop_state=self._loop_state(),
+            from_supply=self._is_supply(inp),
         )
+
+    def _is_supply(self, inp) -> bool:
+        try:
+            return inp in self.supply_sources()
+        except Exception:                             # noqa: BLE001
+            return False
 
     def _key(self, tag: str, *parts) -> tuple:
         """ONE composition rule for the analysis cache keys: the tag,
@@ -1366,42 +1927,126 @@ class SessionController:
                 self._match_policy)
 
     def solve(self, inp: str, out: str, keep=ALL, *,
-              reference: bool = True, fmin: float = 1e3, fmax: float = 1e9,
+              reference: bool = True, fmin: float | None = None,
+              fmax: float = 1e9,
               points: int = 400, max_seconds: float | None = None,
-              progress=None) -> Result:
+              progress=None, opened=None) -> Result:
         """Solve tf(inp, out, keep) and package a `Result`. Cached.
+
+        opened: probes to cut for signals (Analyzer._open): with the stb
+        probe in the feedback wire, the open-loop transfer on the closed
+        loop's operating point. The result's loop_state says which.
 
         keep: ALL (the default) = fully symbolic, [] (or None, its
         alias) = fully numeric, [names] = hybrid.
 
-        A keep=ALL solve over a large symbol space is ALWAYS refused: it cannot
-        finish (a direct symbolic determinant does not terminate at this size),
-        so running it is never what the caller wanted.
+        A keep=ALL solve runs on the expansion by minors, which is priced
+        like a hybrid solve. Only when the expansion declines the matrix and
+        the symbol space is large is it refused, budget or not: the
+        fraction-field determinant left does not finish at that size.
 
         progress: optional callable(done, total) over grid points -- a hybrid
         solve's cost IS the grid, and its size is known up front, so this is real
         progress rather than a spinner. Only the interpolation path reports; a
         direct symbolic determinant has no interior to report from.
 
-        max_seconds additionally caps *hybrid* solves, which are slow but finite.
-        It defaults to None -- no cap -- because a long hybrid solve is often
-        exactly what the user asked for: keeping all twelve conductances of a
+        max_seconds caps hybrid and priced fully symbolic solves, which are
+        slow but finite. It defaults to None -- no cap -- because a long
+        solve is often exactly what the user asked for: keeping all twelve
+        conductances of a
         two-stage amplifier symbolic takes ~250 s and is the tool's headline
         result. Set it when a front end would rather not block.
         """
         # norm_keep, NOT `keep or ()`: ALL and [] are opposites and both used to
         # hash to (), so a numeric result could be served for a symbolic request.
+        # fmin None: a decade under the lowest pole or zero, or 1 kHz
         key = self._key("solve", inp, out, norm_keep(keep),
-                        float(fmin), float(fmax), int(points),
-                        bool(reference))
+                        None if fmin is None else float(fmin),
+                        float(fmax), int(points),
+                        bool(reference), self._opened_key(opened))
         if key not in self._cache:
+            self._refuse_opened_input(inp, opened)
             self._guard_cost(inp, out, keep, max_seconds)
-            H = self._analyzer_ready().tf(inp, out, keep=keep,
-                                          progress=progress)
-            self._cache[key] = self._assemble(
-                H, inp, out, keep, reference=reference,
-                fmin=fmin, fmax=fmax, points=points)
+            H = self._analyzer_for(opened).tf(inp, out, keep=keep,
+                                              progress=progress)
+            # the simulator's AC curve is the closed loop's: no overlay
+            lo = _auto_fmin(H) if fmin is None else fmin
+            r = self._assemble(
+                H, inp, out, keep, reference=reference and not opened,
+                fmin=lo, fmax=fmax, points=points)
+            r.loop_state = self._loop_state(opened)
+            r.opened = opened or None
+            self._cache[key] = r
         return self._cache[key]
+
+    # ------------------------------------------------ the loop condition
+    def loop_probes(self) -> list[str]:
+        """The stb probes present in the working circuit: iprobe-tagged
+        0 V sources, or the run's designated probe. With one in a
+        feedback wire, every transfer and impedance is the closed loop's."""
+        try:
+            names = list(self.tagged_probes)
+            stb = self.stb_probe()
+            if stb and stb not in names:
+                names.append(stb)
+        except Exception:                             # noqa: BLE001
+            return []
+        an = self._analyzer_ready()
+        present = {p.inst for p in an.primitives if p.kind == "vsrc"}
+        return [n for n in names if n in present]
+
+    def _loop_state(self, opened=None) -> str:
+        """What a transfer or impedance result describes, in words: the
+        closed loop through the probes, or the loop cut at the opened
+        ones. Empty when the circuit has no probe. The usability study
+        found every emulated user reading a correct closed-loop result,
+        -6 dB for VIND to vout on the Miller stb bench, as an error."""
+        if opened:
+            names = [opened] if isinstance(opened, str) else list(opened)
+            return (f"open loop: {', '.join(names)} cut for signals, its "
+                    f"input side held at signal ground")
+        probes = self.loop_probes()
+        if probes:
+            return f"closed loop through {', '.join(probes)}"
+        return ""
+
+    def _analyzer_for(self, opened=None):
+        """The analyzer to solve on: the working one, or a copy with the
+        named 0 V sources opened for signals (Analyzer._open), so every
+        form -- exact, full order, lowest order -- solves the open loop on
+        the closed loop's own operating point."""
+        an = self._analyzer_ready()
+        if not opened:
+            return an
+        import copy
+
+        names = tuple(sorted([opened] if isinstance(opened, str)
+                             else opened))
+        memo = self.__dict__.setdefault("_opened_analyzers", {})
+        hit = memo.get(names)
+        if hit is not None and hit[0] is an:
+            return hit[1]
+        an2 = copy.copy(an)
+        an2.primitives = an._open(list(names), None)
+        an2._priced = None
+        memo[names] = (an, an2)
+        return an2
+
+    @staticmethod
+    def _opened_key(opened):
+        if not opened:
+            return ()
+        return tuple(sorted([opened] if isinstance(opened, str)
+                            else opened))
+
+    @staticmethod
+    def _refuse_opened_input(inp, opened):
+        from .engine.mna import MnaError
+
+        names = [opened] if isinstance(opened, str) else list(opened or ())
+        if inp in names:
+            raise MnaError(f"{inp!r} is the input of this solve and cannot "
+                           f"be opened")
 
     @property
     def probes(self) -> list[str]:
@@ -1453,7 +2098,7 @@ class SessionController:
                           phase_deg: float = 5.0, strategy=None,
                           strategy_opts=None, fmin=None, fmax=None,
                           points: int = 400, max_elements=None,
-                          progress=None, note=None) -> Result:
+                          progress=None, note=None, opened=None) -> Result:
         """Driving-point impedance packaged as a Result. `spec` is a
         port-marker instance name (isource = parallel port, vsource =
         series port), or a dict: {"node": n} for Z(n -> ground),
@@ -1497,10 +2142,14 @@ class SessionController:
         opts = dict(strategy_opts or {})
         key = self._key("impedance", tuple(sorted(spec.items())),
                         norm_keep(keep), form, tol_db, mag_db, phase_deg,
-                        strategy, tuple(sorted(opts.items())), fmin, fmax)
+                        strategy, tuple(sorted(opts.items())), fmin, fmax,
+                        self._opened_key(opened))
         if key in self._cache:
             return self._cache[key]
-        an = self._analyzer_ready()
+        # opened: the stb probe cut for signals, as for a transfer -- the
+        # open-loop output impedance, where the closed loop's 5 ohm was
+        # all the Impedance tool could give (usability rerun)
+        an = self._analyzer_for(opened)
         lo = float(fmin) if fmin is not None else 1e3
         hi = float(fmax) if fmax is not None else             (1e7 if form == "lowest" else 1e9)
         if disable and all(p.inst != disable[0] for p in an.primitives):
@@ -1514,7 +2163,8 @@ class SessionController:
                 tol_db=tol_db, mag_db=mag_db, phase_deg=phase_deg,
                 strategy=strategy, opts=opts, fmin=lo, fmax=hi,
                 points=points, max_elements=max_elements,
-                progress=progress, note=note)
+                progress=progress, note=note, opened=opened)
+            r.loop_state = self._loop_state(opened)
             self._cache[key] = r
             return r
         # the progress callback reaches the solver: without it every
@@ -1533,7 +2183,8 @@ class SessionController:
                             fmin=lo, fmax=hi)
         r = self._assemble(tf, spec.get("port") or node, label, keep,
                            reference=False,
-                           fmin=(lo if form == "simplified" else 1e3),
+                           fmin=(lo if form == "simplified"
+                                 else _auto_fmin(tf)),
                            fmax=(hi if form == "simplified" else 1e9),
                            points=points)
         if form == "simplified":
@@ -1545,13 +2196,16 @@ class SessionController:
             # a simplified Z is judged against the exact one: the
             # reference curve IS the exact solution, on this grid
             try:
-                full = self.impedance_result(dict(spec), keep=())
+                full = self.impedance_result(dict(spec), keep=(),
+                                             opened=opened)
                 r.h_ref = np.asarray(getattr(full.tf, "numeric_min",
                                              full.tf.numeric)(r.freqs))
                 r.ref_label = "exact Z"
             except Exception:                     # noqa: BLE001
                 pass
-        if "port" in spec and form == "exact":
+        r.loop_state = self._loop_state(opened)
+        if "port" in spec and form == "exact" and not opened:
+            # the xf curve is the closed loop's: none for an opened one
             port = spec["port"]
             try:
                 import warnings as _w
@@ -1658,15 +2312,19 @@ class SessionController:
 
     def rank_symbols_z(self, spec, *, metric: str = "complex",
                        fmin: float | None = None,
-                       fmax: float | None = None):
+                       fmax: float | None = None, opened=None):
         """Band-sensitivity ranking for an IMPEDANCE response: the
         keep table's contributors must be Z's, not the transfer's --
         Z at a bias node is shaped by a different set than the
         VIND->vout path (field report: the ranking led with the
         transfer's gm while Z(net3) was built on another device).
         Same probe injection as the lowest-order solve; same list
-        shape as rank_symbols."""
-        an2, probe, node = self._z_probe_analyzer(spec)
+        shape as rank_symbols. `opened` ranks the opened loop the solve
+        reads: ranked on the closed loop, the open-loop Z0's gds were
+        not among the automatic ticks and its devices went unnamed
+        (usability rerun)."""
+        an2, probe, node = self._z_probe_analyzer(
+            spec, self._analyzer_for(opened) if opened else None)
         bs = an2.band_sensitivities(probe, node, metric=metric,
                                     fmin=fmin, fmax=fmax)
         return [(name, float(score), float(bs.peak_frequency(name)))
@@ -1675,7 +2333,7 @@ class SessionController:
     def _impedance_lowest(self, spec, keep, an, node, ref, disable,
                           label, *, tol_db, mag_db, phase_deg, strategy,
                           opts, fmin, fmax, points, max_elements,
-                          progress, note) -> Result:
+                          progress, note, opened=None) -> Result:
         """Lowest-order Z: a unit probe isource at the port makes Z an
         ordinary transfer function -- the same MNA system, the same
         z-vector impedance() builds -- so the reactance pursuit, the
@@ -1684,9 +2342,10 @@ class SessionController:
         only: the pursuit reads one output node."""
 
         from .analysis.criteria import make_criterion
-        from .analysis.simplify import snap_unity
 
         an2, probe, node = self._z_probe_analyzer(spec, an)
+        opts = dict(opts)
+        share = opts.pop("simplify_share", None)
 
         crit = make_criterion(strategy=strategy, strategy_opts=opts,
                               eps=None, tol_db=tol_db)
@@ -1700,10 +2359,14 @@ class SessionController:
                                 phase_tol_deg=phase_deg,
                                 strategy=strategy, strategy_opts=opts,
                                 progress=progress, note=note)
-        Hs = H.simplify(mag_tol_db=mag_db, phase_tol_deg=phase_deg,
-                        fmin=fmin, fmax=fmax)
-        full = self.impedance_result(dict(spec), keep=())
-        Hs, snap_k, snap_err = snap_unity(Hs, crit, full.freqs, full.h)
+        from .phases import SIMPLIFYING, announce
+
+        announce(note, SIMPLIFYING)
+        Hs, simp = _simplify_on_budget(H, crit, red, mag_db, phase_deg,
+                                       fmin, fmax, share)
+        full = self.impedance_result(dict(spec), keep=(), opened=opened)
+        Hs, snap_k, snap_err, band_err, red_err = _snap_on_band(
+            Hs, crit, red, lambda: full)
         r = self._assemble(Hs, probe, label, keep, reference=False,
                            fmin=fmin, fmax=fmax, points=points)
         # the reference curve IS the exact solution, on this grid --
@@ -1715,17 +2378,22 @@ class SessionController:
         except Exception:                         # noqa: BLE001
             pass
         r.snap_factor = float(snap_k)
-        band_err = float(red.errors_db[-1]) if red.errors_db else             float(red.baseline_db)
         r.simplified = True
         r.reduced_order = True
+        r.reactances_kept = _reactances_kept(red)
         score, s_unit, mag_err = crit.score_fields(
-            band_err, float(Hs.achieved_mag_err_db))
+            band_err, _fallback_db(crit, Hs, red,
+                                   float(Hs.achieved_mag_err_db),
+                                   lambda: full))
         if score is not None:
             r.band_score, r.band_score_unit = score, s_unit
         r.mag_err_db = float(mag_err)
         r.phase_err_deg = float(Hs.achieved_phase_err_deg)
         r.n_terms_full = _n_terms(H)
         r.band_fmin, r.band_fmax = float(fmin), float(fmax)
+        if getattr(crit, "name", "") == "stability":
+            r.warnings.append(STABILITY_NO_LOOP.format(
+                what="an impedance is not a loop gain"))
         if strategy is not None:
             r.strategy = strategy
         r.enforced_fmin, r.enforced_fmax = float(fmin), float(fmax)
@@ -1741,7 +2409,7 @@ class SessionController:
                          poles_hz=full.poles_hz, zeros_hz=full.zeros_hz)
             det += self._certificate_details(
                 r, None, None, fmin, fmax, crit.eps_equivalent(),
-                len(red.selected), cert=cert, cap=crit.cap)
+                len(red.kept), cert=cert, cap=crit.cap)
         except Exception:                             # noqa: BLE001
             pass                        # advisory, never a show-stopper
         if snap_err is not None:
@@ -1752,6 +2420,7 @@ class SessionController:
                 f"dB shift, measured within the budget against the full "
                 f"response")
         r.details = det
+        _note_displayed(r, crit, red, band_err, red_err, simp)
         return r
 
     def stb_probe(self) -> str | None:
@@ -1879,6 +2548,11 @@ class SessionController:
         and advisories are then those of the simplified T -- the
         honest readout of the form on screen.
 
+        The exact numeric loop gain reads PM, GM and the crossings from
+        the margin ledger's cached decomposition, so the Margins bench
+        shows the same numbers; every other form interpolates them on a
+        4001-point grid. The Result's details say which read it carries.
+
         The default band starts at 1 Hz so the +180-deg DC phase reference
         unwraps correctly even for sub-kHz dominant poles."""
         opts = dict(strategy_opts or {})
@@ -1890,18 +2564,29 @@ class SessionController:
                         band_fmin, band_fmax)
         if key in self._cache:
             return self._cache[key]
-        # gated for EVERY form: the lowest order zeroes reactance
-        # VALUES but keeps the ticked symbols symbolic, so its final
-        # Tian solve carries the same grid as the exact hybrid
-        self._guard_loop_cost(probe, keep, max_seconds)
+        # the exact and simplified forms are gated on the estimate of
+        # the full model's solve. The lowest order is not: it keeps the
+        # ticked symbols but zeroes most reactances before it solves,
+        # and the estimate, priced on the full model, has no way to see
+        # the s-degree that leaves (field report: 411 s refused, 8.5 s
+        # run, 9 kept). Its solve still stops at the memory budget.
+        if form != "lowest":
+            self._guard_loop_cost(probe, keep, max_seconds)
 
         lo = float(band_fmin) if band_fmin is not None else 1e3
         hi = float(band_fmax) if band_fmax is not None else 1e7
         red = crit = None
         n_terms_full = None
+        simp = None
+        # the margin ledger's decomposition, which serves the margins
+        # of the exact numeric loop gain; see _ledger_decomposition
+        led = led_err = None
         if form == "lowest":
             from .analysis.criteria import make_criterion
             from .analysis.loopgain import reduced_loop_gain
+
+            opts = dict(opts)
+            share = opts.pop("simplify_share", None)
 
             crit = make_criterion(strategy=strategy, strategy_opts=opts,
                                   eps=None, tol_db=tol_db)
@@ -1917,9 +2602,12 @@ class SessionController:
                                        strategy=strategy,
                                        strategy_opts=opts,
                                        progress=progress, note=note)
+            from .phases import SIMPLIFYING, announce
+
+            announce(note, SIMPLIFYING)
             n_terms_full = _n_terms(T)
-            T = T.simplify(mag_tol_db=cmag, phase_tol_deg=cph,
-                           fmin=lo, fmax=hi)
+            T, simp = _simplify_on_budget(T, crit, red, cmag, cph, lo, hi,
+                                          share)
         else:
             an = self._analyzer_ready()
             if not is_all(keep) and not norm_keep_list(keep):
@@ -1928,17 +2616,21 @@ class SessionController:
                 # certificate cached on it is rooted once for both
                 from .analysis.tearing import _fingerprint
 
-                tkey = ("suggest_T0",
-                        _fingerprint(an.primitives, an.flat.ground), probe)
-                T = self._tear_cache.get(tkey)
-                if T is None:
-                    T = an.loop_gain(probe, keep=keep, progress=progress,
+                fp = _fingerprint(an.primitives, an.flat.ground)
+                T = self._numeric_T0(an, probe, fp=fp, progress=progress,
                                      note=note)
-                    self._tear_cache[tkey] = T
+                if form == "exact":
+                    try:
+                        led = self._ledger_decomposition(an, probe, fp=fp)
+                    except Exception as exc:         # noqa: BLE001
+                        led_err = exc
             else:
                 T = an.loop_gain(probe, keep=keep, progress=progress,
                                  note=note)
             if form == "simplified":
+                from .phases import SIMPLIFYING, announce
+
+                announce(note, SIMPLIFYING)
                 H0 = T
                 n_terms_full = _n_terms(H0)
                 T = T.simplify(mag_tol_db=mag_db, phase_tol_deg=phase_deg,
@@ -1965,19 +2657,53 @@ class SessionController:
         from .analysis.sensitivity import loop_margins
 
         h_fd = np.asarray(_ev(fd))
-        pm, fpm, gm, fgm = loop_margins(fd, h_fd)
+        cert = None
+        if led is not None:
+            # one set of margins with the Margins bench: the ledger's
+            # crossings, refined by bisection on its root-sum
+            # reconstruction, where the grid would interpolate linearly
+            pm, fpm, gm, fgm = (led.pm_deg, led.f_unity_hz, led.gm_db,
+                                led.f_180_hz)
+            cert = led.stability
+            margin_src = ("margins read from the pole and zero shares "
+                          "that Explain the margins shows, the crossings "
+                          "refined by bisection; the Margins bench shows "
+                          "the same values")
+        else:
+            pm, fpm, gm, fgm = loop_margins(fd, h_fd)
+            why = ("Explain the margins could not read this loop gain "
+                   f"({led_err}); " if led_err is not None else
+                   "Explain the margins reads only the exact numeric "
+                   "loop gain; ")
+            margin_src = (f"margins read on a grid: {why}the crossings are "
+                          f"interpolated linearly on {len(fd)} points of T "
+                          f"from {eng(fmin, 'Hz')} to {eng(fmax, 'Hz')}")
         from .analysis.loophealth import loop_readout
 
-        ro = loop_readout(fd, h_fd, tf=T, margins=(pm, fpm, gm, fgm))
+        ro = loop_readout(fd, h_fd, tf=T, certificate=cert,
+                          margins=(pm, fpm, gm, fgm))
         from .analysis.loophealth import margin_warnings
 
         warns: list[str] = margin_warnings(pm, ro.verdict) + ro.warnings
         if reference and h_ref is None:
             warns.append("no stb reference in this run (model only)")
+        comp_note = None
         if stb_obj is not None and pm is not None and \
                 stb_obj.phase_margin_deg is not None:
             dpm = pm - stb_obj.phase_margin_deg
-            if abs(dpm) > 1.0:
+            if self._compensation is not None:
+                # the run's stb is the amplifier before the applied
+                # compensation: a different PM is the compensation's
+                # effect, not a model error (usability rerun: "model PM
+                # deviates from Spectre stb by +10.27 deg" after Apply)
+                comp_note = (
+                    f"the Spectre stb curve is the amplifier before the "
+                    f"applied compensation, PM "
+                    f"{stb_obj.phase_margin_deg:.1f}°; the compensated "
+                    f"model reads {pm:.1f}°, {dpm:+.1f}°")
+                if ref_label:
+                    ref_label = f"{ref_label}, before the compensation"
+            elif abs(dpm) > 1.0:
                 warns.append(f"model PM deviates from Spectre stb by "
                              f"{dpm:+.2f} deg")
 
@@ -1989,7 +2715,6 @@ class SessionController:
             qty="T",
             dc_gain=dc, dc_gain_db=dc_db,
             poles_hz=T.poles(), zeros_hz=T.zeros(), n_terms=_n_terms(T),
-            tf_latex=sp.latex(T.expr), dc_gain_latex=sp.latex(T.dc_gain()),
             freqs=freqs, h=h, h_ref=h_ref, ref_label=ref_label,
             warnings=warns, tf=T,
             pm_deg=pm, pm_freq_hz=fpm, gm_db=gm, gm_freq_hz=fgm,
@@ -1998,6 +2723,9 @@ class SessionController:
             crossover_shift=ro.crossover_shift,
             stability_verdict=ro.verdict, margin_line=ro.margin_line(),
         )
+        from .phases import STABILITY, announce
+
+        announce(note, STABILITY)
         r.hurwitz, r.hurwitz_note = _hurwitz_for(T)
         if form != "exact":
             r.simplified = True
@@ -2007,9 +2735,14 @@ class SessionController:
             r.band_fmin, r.band_fmax = lo, hi
         if red is not None:
             r.reduced_order = True
-            band_err = float(red.errors_db[-1]) if red.errors_db else                 float(red.baseline_db)
+            r.reactances_kept = _reactances_kept(red)
+            r.zeroed = tuple(red.zeroed)
+            red_err = _reduction_err(red)
+            got = _displayed_err(T, crit, red)
+            band_err = red_err if got is None else got
             score, s_unit, mag_err = crit.score_fields(
-                band_err, float(T.achieved_mag_err_db))
+                band_err, _fallback_db(crit, T, red,
+                                       float(T.achieved_mag_err_db)))
             if score is not None:
                 r.band_score, r.band_score_unit = score, s_unit
             r.mag_err_db = float(mag_err)
@@ -2021,6 +2754,10 @@ class SessionController:
                 else crit.headline(red, band_err, lo, hi, tol_db=tol_db))
             if crit.name:
                 r.details = crit.details(red, band_err, lo, hi)
+            _note_displayed(r, crit, red, band_err, red_err, simp)
+        r.details.append(margin_src)
+        if comp_note:
+            r.details.append(comp_note)
         self._cache[key] = r
         return r
 
@@ -2057,24 +2794,85 @@ class SessionController:
     #: real circuit has far too many for that walk to finish interactively
     TEMPLATE_MAX_TERMS = 1000
 
-    def attach_template(self, result):
+    def _balun_notes(self, inp: str) -> dict:
+        """{numeral: origin} for the factors an ideal balun puts in a
+        formula: driven by the input source on its difference port, it
+        sets each output to half the input, so a gain from that source
+        carries a 0.5 (or a 2) that no element of the amplifier owns.
+        A student and a lecturer took "GBW ~ 0.5*gm1/Cc" against the
+        textbook gm1/Cc for an error (usability rerun)."""
+        if not inp:
+            return {}
+        try:
+            prims = self._analyzer_ready().primitives
+            src = next((p for p in prims if p.inst == inp
+                        and p.kind in ("vsrc", "isrc")), None)
+            if src is None:
+                return {}
+            for p in prims:
+                if p.kind == "balun" and p.nodes[0] in src.nodes \
+                        and p.nodes[0] not in set(self.ground) | {"0"}:
+                    # an output wired to nothing else drives nothing:
+                    # on the Miller bench n is a dangling net1, so only
+                    # vin_p carries the half
+                    used = {n for q in prims if q is not p
+                            for n in q.nodes}
+                    outs = [n for n in p.nodes[2:] if n in used]
+                    if not outs:
+                        continue
+                    on = (outs[0] if len(outs) == 1
+                          else f"each of {outs[0]} and {outs[1]}")
+                    why = (f"from the ideal balun {p.inst}, which puts "
+                           f"half of {inp} on {on}")
+                    return {0.5: why, 2.0: why}
+        except Exception:                             # noqa: BLE001
+            pass
+        return {}
+
+    def attach_template(self, result, note=None):
         """Fill result.template_text with the designer-form summary — A0,
         GBW, one formula per pole/zero — computed from the result's OWN tf,
         so a simplified or reduced result templates its pruned form, not the
         exact one it came from. Returns the result either way: the template
-        is a bonus, never a reason for a solve to fail."""
+        is a bonus, never a reason for a solve to fail.
+
+        `note` hears the stage's name: on the Miller stb bench with ten
+        kept symbols the form takes 13 s after a 1 s solve, and the
+        progress bar called that time "reconstructing"."""
         if result.tf is None or result.template_text is not None:
             return result
         if result.n_terms > self.TEMPLATE_MAX_TERMS:
             return result
         from .analysis.template import factored_form as _fac
         from .analysis.template import template_form as _tpl
+        from .phases import DESIGNER_FORM, announce
+
+        announce(note, DESIGNER_FORM)
 
         try:
             form = _tpl(result.tf)
+            # A0's unit, so its numerals get theirs (dimensions.py)
+            from . import dimensions as _dim
+
+            form.dc_unit = {"AV": _dim.PURE, "AI": _dim.PURE,
+                            "Z": _dim.OHM, "Y": _dim.SIEMENS}.get(
+                getattr(result, "qty", None))
+            form.pure_notes = self._balun_notes(getattr(result, "inp", ""))
+            # a lowest-order form over its allowed error: its GBW moved
+            # 833 -> 867 MHz on the 5T OTA with only the strip saying
+            # the form missed (usability rerun)
+            form.over_budget = bool(
+                getattr(result, "reduced_order", False)
+                and getattr(result, "band_score_unit", "") == "x budget"
+                and (getattr(result, "band_score", None) or 0.0) > 1.0)
             text = form.describe()
         except Exception:
             return result
+        try:
+            result.formula_note = _formula_note(
+                form, bool(getattr(result, "reduced_order", False)))
+        except Exception:                             # noqa: BLE001
+            pass
         try:
             # the same roots as the product a hand analysis writes
             text += chr(10) + _fac(result.tf, form).describe()
@@ -2125,7 +2923,8 @@ class SessionController:
                            tol_db: float = 1.0,
                            max_symbols: int = 5,
                            strategy: str | None = None,
-                           strategy_opts: dict | None = None) -> list[str]:
+                           strategy_opts: dict | None = None,
+                           opened=None) -> list[str]:
         """The keep set for a LOWEST-ORDER solve: the letters of the story.
 
         A lowest-order model is A0 and a dominant pole; the useful keeps
@@ -2146,16 +2945,18 @@ class SessionController:
         lowest-order solve will run under -- its budgets and its order
         cap -- so the letters suggested are the letters that solve
         keeps; the legacy dB pursuit is the fallback for callers that
-        name no strategy. Cached."""
+        name no strategy. `opened` reads the circuit with that probe
+        cut, as the solve will. Cached."""
         opts = dict(strategy_opts or {})
         key = self._key("storykeep", inp, out, float(fmin),
                         float(fmax), float(tol_db), max_symbols,
-                        strategy, tuple(sorted(opts.items())))
+                        strategy, tuple(sorted(opts.items())),
+                        self._opened_key(opened))
         if key in self._cache:
             return list(self._cache[key])
         from .analysis.sensitivity import _reactive_symbols
 
-        an = self._analyzer_ready()
+        an = self._analyzer_for(opened)
         red = an.dominant_reactances(inp, out, tol_db, fmin, fmax,
                                      strategy=strategy,
                                      strategy_opts=opts or None)
@@ -2460,6 +3261,47 @@ class SessionController:
         self._cache.clear()
         self._op_values = None       # OP symbols changed with the circuit
 
+    def apply_compensation(self, probe: str, branches, *, removed=(),
+                           label: str = ""):
+        """Make a compensation suggestion part of the working circuit and
+        confirm it: `branches` are dicts with node_a, node_b (None for
+        ground), C and R (0 for a plain capacitor), `removed` the
+        existing instances the suggestion replaced. Every later analysis
+        sees the compensated circuit until revert_compensation. Returns
+        the loop gain at `probe` solved on it, numeric, whose margins are
+        the confirmation the preview's rank-one update promised."""
+        branches = [dict(b) for b in branches]
+        if not branches and not removed:
+            raise ValueError("apply_compensation: nothing to apply")
+        for i, b in enumerate(branches, 1):
+            b.setdefault("name", f"comp{i}")
+            b.setdefault("R", 0.0)
+        self._compensation = {"probe": probe, "branches": branches,
+                              "removed": list(removed), "label": label}
+        self._analyzer = None
+        self._cache.clear()
+        self._op_values = None
+        r = self.loop_gain(probe)
+        self._compensation.update(pm_deg=r.pm_deg, pm_freq_hz=r.pm_freq_hz,
+                                  gm_db=r.gm_db)
+        return r
+
+    def revert_compensation(self) -> None:
+        """Back to the circuit before the compensation was applied."""
+        self._compensation = None
+        self._analyzer = None
+        self._cache.clear()
+        self._op_values = None
+
+    def compensation_summary(self) -> dict | None:
+        """The applied compensation: probe, branches, removed instances,
+        label and the confirmed margins, or None."""
+        if self._compensation is None:
+            return None
+        out = dict(self._compensation)
+        out["branches"] = [dict(b) for b in out["branches"]]
+        return out
+
     def equivalent_elements(self) -> list:
         """The active reduction's lumped equivalents: each a dict with
         name (the symbol in H(s): Geq_I0_net8), kind, node, members
@@ -2511,7 +3353,9 @@ class SessionController:
         cached = getattr(result, "_expanded_result", None)
         if cached is not None and cached[0] == [d[0] for d in defs]:
             return cached[1]
-        by_name = {str(s_): s_ for s_ in tf.expr.free_symbols}
+        from .engine.mna import tf_free_symbols
+
+        by_name = {str(s_): s_ for s_ in tf_free_symbols(tf)}
         subs = {}
         for name, expr, _val in defs:
             if name in by_name:
@@ -2631,9 +3475,16 @@ class SessionController:
             rf = np.asarray(result.freqs, dtype=float)
             m = (rf >= float(fmin)) & (rf <= float(fmax))
             if m.sum() >= 8:
+                # the imported circuit with the result's own loop opened:
+                # an open-loop result against the closed loop is two
+                # different transfers, not an error
+                opened = getattr(result, "opened", None)
+                prims = (pristine._open(opened, None) if opened
+                         else pristine.primitives)
+                if opened:
+                    rep["loop_state"] = getattr(result, "loop_state", "")
                 hp = tearing._numeric_response(
-                    pristine.primitives, gnd, inp, out, rf[m],
-                    pristine._alias)
+                    prims, gnd, inp, out, rf[m], pristine._alias)
                 rep["solve_score"] = getattr(result, "band_score", None)
                 rep["grand_score"] = float(
                     crit.score(rf[m], hp, np.asarray(result.h)[m]))
@@ -2686,7 +3537,7 @@ class SessionController:
         return atts
 
     def explain_numerals(self, inp: str, out: str, keep=(), *,
-                         progress=None, **kw):
+                         zeroed=(), progress=None, opened=None, **kw):
         """Which collapsed parameters carry each numeral of the transfer
         function (analysis/explain.py). A hybrid solve substitutes every
         unkept parameter before solving, so the numbers in a simplified
@@ -2694,23 +3545,49 @@ class SessionController:
         them back, per coefficient of N(s) and D(s), from one matrix
         inverse per s-sample. Kept symbols are excluded — they are
         already letters. Cached; `progress` stays outside the
-        cache-bypass kwargs."""
-        key = self._key("numerals", inp, out, tuple(sorted(keep)))
+        cache-bypass kwargs.
+
+        out = "T@probe", as a loop-gain Result names it, explains the
+        loop gain at that probe: the numerator and denominator of
+        T = -N/(D - N). `zeroed` names the reactances a lowest-order
+        result set to zero before its solve (Result.zeroed), so the
+        coefficients explained are those of the model it solved.
+        `opened` names the probe a transfer result cut (Result.opened):
+        the stories read the opened circuit that result was solved on.
+        Since the loop opens by default on an stb bench, the closed-only
+        explanations left the first transfer unexplainable."""
+        zeroed = tuple(sorted(zeroed))
+        opened = None if out.startswith("T@") else opened
+        key = self._key("numerals", inp, out, tuple(sorted(keep)), zeroed,
+                        self._opened_key(opened))
         if not kw and key in self._cache:
             return self._cache[key]
-        from .analysis.explain import explain_coefficients
+        import dataclasses
+
+        from .analysis.explain import (explain_coefficients,
+                                       explain_loop_coefficients)
         from .engine.mna import hybrid_split
 
-        sysm = self._analyzer_ready().system(inp)
+        loop = out.startswith("T@")
+        sysm = self._analyzer_for(opened).system(out[2:] if loop else inp)
+        if zeroed:
+            vals = dict(sysm.values)
+            vals.update({n: 0.0 for n in zeroed if n in vals})
+            sysm = dataclasses.replace(sysm, values=vals)
         _, kept = hybrid_split(sysm, list(keep))
-        stories = explain_coefficients(sysm, out, exclude=set(kept),
-                                       progress=progress, **kw)
+        if loop:
+            stories = explain_loop_coefficients(
+                sysm, out[2:], exclude=set(kept), progress=progress, **kw)
+        else:
+            stories = explain_coefficients(sysm, out, exclude=set(kept),
+                                           progress=progress, **kw)
         if not kw:
             self._cache[key] = stories
         return stories
 
     def explain_per_numeral(self, inp: str, out: str, keep=(), *,
-                            progress=None, fast: bool = False, **kw):
+                            zeroed=(), progress=None, fast: bool = False,
+                            opened=None, **kw):
         """Per-numeral attribution: every collapsed numeral of the hybrid
         expression (coefficient of s^k · kept-monomial) with its
         contributors, from a derivative sweep over the hybrid grid
@@ -2722,47 +3599,102 @@ class SessionController:
         mpfr sweep (~20x, measured): the numeral slots and values come
         from the cached solve's exact expression, shares from the
         kernel, and any slot the kernel cannot confirm arrives with
-        approx=True. It solves first if no solve is cached."""
+        approx=True. It solves first if no solve is cached.
+
+        out = "T@probe" resolves the loop gain at that probe, and
+        `zeroed` names the reactances a lowest-order result set to zero
+        before its solve, as for explain_numerals; so does `opened`."""
+        zeroed = tuple(sorted(zeroed))
+        opened = None if out.startswith("T@") else opened
         key = self._key("pernumeral", fast, inp, out,
-                        tuple(sorted(keep)))
+                        tuple(sorted(keep)), zeroed,
+                        self._opened_key(opened))
         if not kw and key in self._cache:
             return self._cache[key]
-        sysm = self._analyzer_ready().system(inp)
-        if fast:
-            from .analysis.explain import explain_per_numeral_fast as _f
+        import dataclasses
 
-            # a lowest-order display leaves the plain solve uncached, so
-            # this may BE a full hybrid solve — without the progress
-            # thread the deep action sat on a dead bar for its duration
-            r = self.solve(inp, out, keep=list(keep), progress=progress)
-            stories = _f(sysm, out, keep, r.tf.expr,
-                         progress=progress, **kw)
+        from .analysis import explain as ex
+        from .engine.mna import MnaError
+
+        loop = out.startswith("T@")
+        probe = out[2:]
+        sysm = self._analyzer_for(opened).system(probe if loop else inp)
+        if zeroed:
+            vals = dict(sysm.values)
+            vals.update({n: 0.0 for n in zeroed if n in vals})
+            sysm = dataclasses.replace(sysm, values=vals)
+        # a lowest-order display leaves the plain solve uncached, so
+        # this may BE a full hybrid solve — without the progress thread
+        # the deep action sat on a dead bar for its duration
+        if loop:
+            from .analysis.loopgain import loop_gain, tian_linear
+
+            expr = loop_gain(sysm, probe, list(keep),
+                             progress=progress).expr
+            num, den = tian_linear(sysm, probe)
+        elif zeroed:
+            # a lowest-order transfer: the plain solve of its pruned
+            # model, the one reduce_solve simplified for display
+            from .engine.mna import solve_tf
+
+            expr = solve_tf(sysm, out, list(keep), progress=progress).expr
+            num, den = ex.transfer_spec(sysm, out)
         else:
-            from .analysis.explain import explain_per_numeral as _deep
-
-            stories = _deep(sysm, out, keep, progress=progress, **kw)
+            expr = self.solve(inp, out, keep=list(keep),
+                              progress=progress, opened=opened).tf.expr
+            num, den = ex.transfer_spec(sysm, out)
+        ckw = {k: v for k, v in kw.items() if k in ("top", "min_share")}
+        if fast:
+            if loop:
+                stories = ex.explain_loop_per_numeral_fast(
+                    sysm, probe, keep, expr, progress=progress, **kw)
+            else:
+                stories = ex.explain_per_numeral_fast(
+                    sysm, out, keep, expr, progress=progress, **kw)
+            # numerals the float64 pass could not confirm, most often
+            # because the solve divided out a common factor: the exact
+            # pass, which divides it out too, when its grid is small
+            if any(st.approx for st in stories):
+                try:
+                    stories = ex.explain_per_numeral_cancelled(
+                        sysm, num, den, keep, expr, progress=progress,
+                        max_grid=self.EXACT_NUMERAL_GRID, **ckw)
+                except MnaError:
+                    pass
+        else:
+            stories = ex.explain_per_numeral_cancelled(
+                sysm, num, den, keep, expr, progress=progress, **ckw)
         if not kw:
             self._cache[key] = stories
         return stories
 
-    def cached_per_numeral(self, inp: str, out: str, keep=()):
+    #: the largest kept-symbol grid the exact per-numeral pass takes on
+    #: its own when the float64 pass leaves numerals unconfirmed: about
+    #: 0.75 s a point on the SKY130 folded cascode
+    EXACT_NUMERAL_GRID = 64
+
+    def cached_per_numeral(self, inp: str, out: str, keep=(), *,
+                           zeroed=(), opened=None):
         """The explain_per_numeral stories if already computed, else
         None — never computes. Exact stories win over fast ones when
         both exist."""
-        tail = (inp, out, tuple(sorted(keep)),
-                tuple(self._matches), self.circuit_state,
-                self._match_policy)
-        exact = self._cache.get(("pernumeral", False) + tail)
+        opened = None if out.startswith("T@") else opened
+        parts = (inp, out, tuple(sorted(keep)), tuple(sorted(zeroed)),
+                 self._opened_key(opened))
+        exact = self._cache.get(self._key("pernumeral", False, *parts))
         if exact is not None:
             return exact
-        return self._cache.get(("pernumeral", True) + tail)
+        return self._cache.get(self._key("pernumeral", True, *parts))
 
-    def cached_numerals(self, inp: str, out: str, keep=()):
+    def cached_numerals(self, inp: str, out: str, keep=(), *,
+                        zeroed=(), opened=None):
         """The explain_numerals stories if already computed for this
         configuration, else None — never computes. The Expression view's
         numeral hover uses this to know whether to show contributors or
         the run-the-analysis prompt."""
-        key = self._key("numerals", inp, out, tuple(sorted(keep)))
+        opened = None if out.startswith("T@") else opened
+        key = self._key("numerals", inp, out, tuple(sorted(keep)),
+                        tuple(sorted(zeroed)), self._opened_key(opened))
         return self._cache.get(key)
 
     def advise_split(self, inp: str, out: str, keep=(), **kw):
@@ -2857,26 +3789,85 @@ class SessionController:
         self._cache[key] = out
         return out
 
+    def _numeric_T0(self, an, probe: str, *, system=None, fp=None,
+                    progress=None, note=None):
+        """The numeric loop gain T0 at `probe` of the analyzer `an`,
+        through the content-addressed tearing cache under
+        tearing.t0_key: the one TransferFunction the loop gain at
+        keep=[], the margin ledger and the compensation search share,
+        so the stability certificate cached on it is rooted once.
+        `system` is the probe's system when the caller has built it,
+        and `fp` the fingerprint of an's circuit when it has that."""
+        from .analysis.tearing import _fingerprint, t0_key
+
+        if fp is None:
+            fp = _fingerprint(an.primitives, an.flat.ground)
+        key = t0_key(fp, probe)
+        T = self._tear_cache.get(key)
+        if T is None:
+            if system is None:
+                T = an.loop_gain(probe, keep=[], progress=progress,
+                                 note=note)
+            else:
+                from .analysis.loopgain import loop_gain
+
+                T = loop_gain(system, probe, [], progress=progress,
+                              note=note)
+            self._tear_cache[key] = T
+        return T
+
+    def _ledger_decomposition(self, an, probe: str, *, system=None,
+                              fp=None, progress=None, note=None):
+        """The margin ledger's decomposition of the numeric T0 at
+        `probe`: the shares, the crossings refined by bisection, the
+        certificate and the readout, without any attribution. It costs
+        milliseconds once T0 is solved, against tens of seconds for the
+        attribution, so the loop gain at keep=[] can afford it on every
+        solve. Cached under tearing.decomposition_key beside T0, so the
+        loop gain's Result and the margin ledger read their PM, GM and
+        crossings from this one object. Raises what margin_ledger
+        raises, for example on a loop gain with two roots at the
+        origin."""
+        from .analysis.marginledger import margin_ledger as _ledger
+        from .analysis.tearing import _fingerprint, decomposition_key
+
+        if fp is None:
+            fp = _fingerprint(an.primitives, an.flat.ground)
+        key = decomposition_key(fp, probe)
+        led = self._tear_cache.get(key)
+        if led is None:
+            T = self._numeric_T0(an, probe, system=system, fp=fp,
+                                 progress=progress, note=note)
+            led = _ledger(T)
+            self._tear_cache[key] = led
+        return led
+
     def _ledger_of(self, system, fp, probe, an,
                    complexity: int = 1):
         """One point's attributed ledger -- modal owners AND the L-G
         root sensitivities -- through the content-addressed tearing cache:
         the fingerprint IS the identity of the circuit at that
         operating point, so this survives OP switches and is shared
-        between margin_ledger and margin_ledger_set."""
-        from .analysis.loopgain import loop_gain
-        from .analysis.marginledger import attach_root_sensitivities
-        from .analysis.marginledger import margin_ledger as _ledger
+        between margin_ledger and margin_ledger_set.
+
+        The attribution writes into the entries, so it works on a copy
+        of the cached decomposition: the decomposition the loop gain
+        reads stays as it was, and the margins of the two are the same
+        numbers by construction."""
+        import copy
+        import dataclasses
+
+        from .analysis.marginledger import (attach_root_sensitivities,
+                                            attribute_ledger)
 
         lkey = ("margin_ledger", fp, probe, complexity)
         led = self._tear_cache.get(lkey)
         if led is None:
-            tkey = ("suggest_T0", fp, probe)
-            T = self._tear_cache.get(tkey)
-            if T is None:
-                T = loop_gain(system, probe, [])
-                self._tear_cache[tkey] = T
-            led = _ledger(T, system=system)
+            base = self._ledger_decomposition(an, probe, system=system,
+                                              fp=fp)
+            led = dataclasses.replace(base,
+                                      entries=copy.deepcopy(base.entries))
+            attribute_ledger(led, system)
             attach_root_sensitivities(led, system, an.primitives, probe,
                           alias=an._alias, complexity=complexity)
             self._tear_cache[lkey] = led
@@ -2900,7 +3891,8 @@ class SessionController:
         fixed -- it does exactly when the pole is that node's time
         constant, and where it does not the aggregate stands
         unchanged."""
-        from .analysis.marginledger import _collect_stamps, _tian_context
+        from .analysis.marginledger import _tian_context
+        from .analysis.stamps import collect_stamps as _collect_stamps
         from .analysis.portg import conductance_for_aggregate
         from .analysis.secondorder import loop_pole_jet
         from .engine.mna import build_mna
@@ -2994,7 +3986,8 @@ class SessionController:
         Deliberately on demand: a ray sweep costs seconds, where the
         ledger itself must stay interactive. See analysis.rays."""
         from .analysis import rays
-        from .analysis.marginledger import _collect_stamps, _tian_context
+        from .analysis.marginledger import _tian_context
+        from .analysis.stamps import collect_stamps as _collect_stamps
         from .analysis.secondorder import loop_pole_jet
         from .engine.mna import build_mna
 
@@ -3176,20 +4169,23 @@ class SessionController:
                       cache=self._tear_cache, progress=progress, **kw)
 
     def _guard_cost(self, inp, out, keep, max_seconds) -> None:
-        """Refuse a solve we can see will not finish, instead of hanging.
+        """Refuse a solve we can see will not finish, or not within the
+        caller's budget, instead of hanging.
 
-        Two different signals, because there are two solve paths:
-
-        * hybrid/numeric -> interpolation, which `seconds` is calibrated for.
-        * keep=ALL -> a DIRECT symbolic determinant, which the interp cost model
-          does NOT describe. There `seconds` is an extrapolation of the wrong
-          path, so we judge on `grid_size` (the size of the symbol space) and
-          refuse to quote a wall-clock we cannot honestly predict.
+        * hybrid/numeric -> interpolation or the expansion by minors,
+          both priced by the estimate; refused only over a budget the
+          caller gave. 250 s of hybrid solving is a result, not a hang.
+        * keep=ALL that the expansion by minors takes (estimate path
+          'expand') -> priced as well (analysis/direct_cost.py), with
+          the reading of the answer that the Result does after the
+          solve. It ends, fast or slow: an answer too large for the
+          memory budget is an error within seconds. So it is gated
+          like a hybrid solve.
+        * keep=ALL whose plan the expansion declines -> the fraction-
+          field determinant, which no model prices and which does not
+          finish past a small symbol space. Judged on `grid_size` and
+          refused even with no budget.
         """
-        # keep=ALL is checked even with no budget: it cannot finish, so "run it
-        # anyway" is not a meaningful choice. A hybrid solve only gets capped if
-        # the caller actually asked for a cap -- 250 s of hybrid solving is a
-        # result, not a hang, and refusing it would block the tool's main use.
         if max_seconds is None and not is_all(keep):
             return
         try:
@@ -3198,14 +4194,27 @@ class SessionController:
             return                      # an estimate is a courtesy, never a gate
 
         if is_all(keep):
+            secs = _expansion_seconds(est)
+            if secs is not None:
+                if max_seconds is None or secs <= max_seconds:
+                    return
+                raise SolveTooLarge(
+                    f"{inp} → {out}, fully symbolic (keep=ALL): estimated "
+                    f"{secs:.0f} s for the expansion by minors and the "
+                    f"reading of its ~{est.terms:.3g} terms, over the "
+                    f"{max_seconds:.0f} s budget.\n"
+                    f"Use suggest_keep()/plan_keep() to pick a keep set, "
+                    f"keep=[] for a numeric solve, or pass max_seconds=None "
+                    f"to insist.")
             if est.grid_size <= _SYMBOLIC_GRID_LIMIT:
                 return
             raise SolveTooLarge(
                 f"{inp} → {out}, fully symbolic (keep=ALL): {len(est.kept_names)} "
-                f"symbols, symbol space {est.grid_size:.3g}. The symbolic "
-                f"determinant is intractable at this size — it will not finish.\n"
-                f"Use suggest_keep()/plan_keep() to pick a keep set, keep=[] for "
-                f"a numeric solve, or max_seconds=None to insist.")
+                f"symbols, symbol space {est.grid_size:.3g}, and the expansion "
+                f"by minors declines this matrix. The fraction-field determinant "
+                f"left does not finish at this size.\n"
+                f"Use suggest_keep()/plan_keep() to pick a keep set, or keep=[] "
+                f"for a numeric solve.")
 
         if est.seconds is None or est.seconds <= max_seconds:
             return
@@ -3218,19 +4227,25 @@ class SessionController:
     def simplify(self, inp: str, out: str, keep=ALL, *,
                  mag_db: float = 1.0, phase_deg: float = 5.0,
                  reference: bool = True, fmin: float = 1e3, fmax: float = 1e9,
-                 points: int = 400, progress=None) -> Result:
+                 points: int = 400, progress=None,
+                 opened=None) -> Result:
         """Error-budgeted simplification of tf(inp, out, keep): prune negligible
         terms within `mag_db`/`phase_deg`. The Result carries the achieved error
-        and the term count before/after pruning."""
+        and the term count before/after pruning. opened as for solve."""
         key = self._key("simplify", inp, out, norm_keep(keep),
-                        mag_db, phase_deg, float(fmin), float(fmax))
+                        mag_db, phase_deg, float(fmin), float(fmax),
+                        self._opened_key(opened))
         if key not in self._cache:
-            H = self._analyzer_ready().tf(inp, out, keep=keep,
-                                          progress=progress)
+            self._refuse_opened_input(inp, opened)
+            H = self._analyzer_for(opened).tf(inp, out, keep=keep,
+                                              progress=progress)
             Hs = H.simplify(mag_tol_db=mag_db, phase_tol_deg=phase_deg,
                             fmin=fmin, fmax=fmax)
-            r = self._assemble(Hs, inp, out, keep, reference=reference,
+            r = self._assemble(Hs, inp, out, keep,
+                               reference=reference and not opened,
                                fmin=fmin, fmax=fmax, points=points)
+            r.loop_state = self._loop_state(opened)
+            r.opened = opened or None
             r.simplified = True
             r.mag_err_db = float(Hs.achieved_mag_err_db)
             r.phase_err_deg = float(Hs.achieved_phase_err_deg)
@@ -3302,7 +4317,7 @@ class SessionController:
                      strategy: str | None = None,
                      strategy_opts: dict | None = None,
                      points: int = 400, progress=None,
-                     note=None) -> Result:
+                     note=None, opened=None) -> Result:
         """Reduced-ORDER symbolic solve: keep only the reactances that shape H(s)
         over [fmin, fmax] (within tol_db), drop the rest, then collapse the
         coefficients with simplify. This lowers the pole count -- which Simplify
@@ -3316,15 +4331,19 @@ class SessionController:
         key = self._key("reduce", inp, out, norm_keep(keep), tol_db,
                         max_elements, mag_db, phase_deg, fmin, fmax,
                         floor_db, floor_abs_db, eps, strategy,
-                        tuple(sorted(opts.items())))
+                        tuple(sorted(opts.items())),
+                        self._opened_key(opened))
         if key not in self._cache:
             from .analysis.criteria import make_criterion
 
-            an = self._analyzer_ready()
+            self._refuse_opened_input(inp, opened)
+            an = self._analyzer_for(opened)
             # ONE criterion object carries the tolerance contract's math
             # (used by the pursuit, see analysis/criteria.py) AND its
             # language (the strip headline, the Summary details, the
             # score units) -- the two halves can no longer drift.
+            opts = dict(opts)
+            share = opts.pop("simplify_share", None)
             crit = make_criterion(strategy=strategy, strategy_opts=opts,
                                   eps=eps, tol_db=tol_db)
             if max_elements is not None and crit.cap is not None:
@@ -3341,34 +4360,59 @@ class SessionController:
                                    eps=eps, strategy=strategy,
                                    strategy_opts=opts,
                                    progress=progress, note=note)
-            Hs = H.simplify(mag_tol_db=mag_db, phase_tol_deg=phase_deg,
-                            fmin=fmin, fmax=fmax)
+            from .phases import SIMPLIFYING, announce
+
+            announce(note, SIMPLIFYING)
+            Hs, simp = _simplify_on_budget(H, crit, red, mag_db,
+                                           phase_deg, fmin, fmax, share)
             # the coefficient snap: the leading numeral of the DC gain
             # (a collapsed ratio of unkept parameters on the path) goes
             # to exactly 1 when the snapped form still meets the
             # contract against the FULL response -- one more measured
             # approximation, never a cosmetic rounding
-            from .analysis.simplify import snap_unity
-
-            full = self.solve(inp, out, [])
-            Hs, snap_k, snap_err = snap_unity(Hs, crit, full.freqs, full.h)
-            r = self._assemble(Hs, inp, out, keep, reference=reference,
+            Hs, snap_k, snap_err, band_err, red_err = _snap_on_band(
+                Hs, crit, red,
+                lambda: self.solve(inp, out, [], opened=opened))
+            r = self._assemble(Hs, inp, out, keep,
+                               reference=reference and not opened,
                                fmin=fmin, fmax=fmax, points=points)
+            r.loop_state = self._loop_state(opened)
+            r.opened = opened or None
+            if opened and r.h_ref is None:
+                # the run's AC curve is the closed loop's, so an opened
+                # result had none and the Error tab stood empty
+                # (usability rerun): it is read against its own exact
+                # solution, as the impedance reduction is
+                try:
+                    ex = self.solve(inp, out, [], opened=opened)
+                    r.h_ref = np.asarray(getattr(
+                        ex.tf, "numeric_min", ex.tf.numeric)(r.freqs))
+                    r.ref_label = "exact, loop open"
+                except Exception:                 # noqa: BLE001
+                    pass
             r.snap_factor = float(snap_k)
-            band_err = float(red.errors_db[-1]) if red.errors_db else \
-                float(red.baseline_db)
             r.simplified = True
             r.reduced_order = True
+            r.reactances_kept = _reactances_kept(red)
+            # the explanations read the model this result was solved on
+            r.zeroed = tuple(red.zeroed)
             # the normalized score travels beside mag_err_db with its
             # unit named; mag_err_db itself is ALWAYS a genuine dB figure
             score, s_unit, mag_err = crit.score_fields(
-                band_err, float(Hs.achieved_mag_err_db))
+                band_err, _fallback_db(
+                    crit, Hs, red, float(Hs.achieved_mag_err_db),
+                    lambda: self.solve(inp, out, [], opened=opened)))
             if score is not None:
                 r.band_score, r.band_score_unit = score, s_unit
             r.mag_err_db = float(mag_err)
             r.phase_err_deg = float(Hs.achieved_phase_err_deg)
             r.n_terms_full = _n_terms(H)
             r.band_fmin, r.band_fmax = float(fmin), float(fmax)
+            ls = str(r.loop_state or "")
+            if getattr(crit, "name", "") == "stability" \
+                    and ls.startswith("closed loop"):
+                r.warnings.append(STABILITY_NO_LOOP.format(
+                    what=f"this transfer is the {ls}"))
             if crit.name:
                 if strategy is not None:
                     r.strategy = strategy
@@ -3385,7 +4429,7 @@ class SessionController:
                 det = crit.details(red, band_err, fmin, fmax)
                 det += self._certificate_details(
                     r, inp, out, fmin, fmax, crit.eps_equivalent(),
-                    len(red.selected),
+                    len(red.kept),
                     label=(f"{eps:.0%}" if crit.name == "anchored"
                            else ""), cap=crit.cap)
                 r.details = det
@@ -3403,14 +4447,20 @@ class SessionController:
                     f"on the path) divided out -- a uniform {snap_err:.3g} "
                     f"dB shift, measured within the budget against the full "
                     f"response")
+            _note_displayed(r, crit, red, band_err, red_err, simp)
+            _flag_unstable_model(
+                r, lambda: self.solve(inp, out, [], opened=opened))
             self._cache[key] = r
         return self._cache[key]
 
     def rank_symbols(self, inp: str, out: str, *, metric: str = "complex",
-                     fmin: float | None = None, fmax: float | None = None):
+                     fmin: float | None = None, fmax: float | None = None,
+                     opened=None):
         """Band-sensitivity ranking for keep-set selection: a list of
-        (name, score, peak_Hz) descending. All numeric; no symbolic solve."""
-        bs = self._analyzer_ready().band_sensitivities(
+        (name, score, peak_Hz) descending. All numeric; no symbolic solve.
+        `opened`: rank the circuit with that probe cut, as the solve
+        will read it."""
+        bs = self._analyzer_for(opened).band_sensitivities(
             inp, out, metric=metric, fmin=fmin, fmax=fmax)
         return [(name, float(score), float(bs.peak_frequency(name)))
                 for name, score in bs.rank(fmin, fmax)]

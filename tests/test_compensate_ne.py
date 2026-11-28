@@ -28,10 +28,10 @@ import sympy as sp
 
 from circuitinsight.adapters.spectre import SpectreRun
 from circuitinsight.analysis.compensate import (
-    Candidate, LoopGainUpdater, _dominant_pair, _margins_of, _numeric_A,
+    Candidate, LoopGainUpdater, _dominant_pair, _margins_of,
     _scaled_roots, locus_family, multi_locus,
     suggest_compensation, suggest_multi_compensation)
-from circuitinsight.engine.mna import S, _det, build_mna
+from circuitinsight.engine.mna import S, _det, build_mna, numeric_A
 
 FIX = Path(__file__).resolve().parent / "fixtures" / "spectre" / "miller"
 
@@ -51,7 +51,7 @@ def sys_uncomp():
 def _augmented_roots(system, pairs, vals):
     """Exact natural frequencies (Hz) by stamping each branch with an explicit
     internal RC node -- the independent ground truth for multi_locus."""
-    A = _numeric_A(system)
+    A = numeric_A(system)
     dim = A.rows
     extra = sum(1 for _, R in vals if R != 0)
     Aug = sp.zeros(dim + extra, dim + extra)

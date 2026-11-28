@@ -455,6 +455,25 @@ def _fingerprint(prims, ground) -> tuple:
                          for p in prims)), tuple(ground))
 
 
+def t0_key(fp, probe: str) -> tuple:
+    """The latency-cache key of the numeric loop gain T0 at `probe` of
+    the circuit with fingerprint `fp`: the one T the session's loop
+    gain at keep=[], the margin ledger and the compensation search
+    share, so the stability certificate cached on it is rooted once.
+    The fingerprint leaves out the alias map, which a numeric T does
+    not depend on."""
+    return ("suggest_T0", fp, probe)
+
+
+def decomposition_key(fp, probe: str) -> tuple:
+    """The latency-cache key of the margin ledger's decomposition of the
+    T0 under t0_key(fp, probe): the shares and the refined crossings,
+    without the attribution. The session's loop gain at keep=[] reads
+    its PM, GM and crossing frequencies from it, and the margin ledger
+    attributes a copy of it, so the two report one set of margins."""
+    return ("ledger_decomposition", fp, probe)
+
+
 def _keep_key(keep) -> tuple | str:
     from ..keep import is_all
 
@@ -876,6 +895,9 @@ def _split_loop_gain_tian(primitives, ground, probe, cut, keep=(),
     sol1 = M2.LUsolve(rhs_e1)
     sol2 = M2.LUsolve(rhs_e2)
 
+    # the four Tian reads and Eq. 30, symbolically: the numeric paths
+    # read them through analysis.tianreads, which takes C on row p and
+    # checks the closed branch that makes it equal to this read on n
     Bv, Dv = -sol1[iv_b], sol1[iv_p]
     Ai, Ci = -sol2[iv_b], sol2[iv_n]
     expr = -(2 * (Ai * Dv - Bv * Ci) - Ai + Dv) / \

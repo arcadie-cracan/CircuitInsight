@@ -46,6 +46,8 @@ from .simplify import (  # noqa: F401
     prepare_display,
     round_expr,
     tf_latex,
+    display_latex,
+    for_paste,
 )
 from .figures import (  # noqa: F401
     _OVERLAY_COLORS,
@@ -59,6 +61,7 @@ from .figures import (  # noqa: F401
     error_figure,
     expr_figure,
     fidelity,
+    fidelity_window,
     figure_legend,
     reference_figure,
     refresh_legend,
@@ -71,6 +74,9 @@ from .report import (  # noqa: F401
     report_section,
     session_report,
     stability_lines,
+    stability_katex,
+    accuracy_line,
+    headline_roots,
     summary_text,
     traces_csv,
 )

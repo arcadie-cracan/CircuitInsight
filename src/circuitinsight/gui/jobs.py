@@ -137,7 +137,7 @@ class JobRunnerMixin:
             self.log(f"engine restart failed: {exc}")
 
     def _launch(self, fn, label, on_done=None, est_s=_KEEP_EST,
-                growth_reason=None, verdict="DONE"):
+                growth_reason=None, verdict="DONE", est_why=None):
         for b in (self.solve_btn,
                   self.a_solve, self.a_simplify, self.a_reduce):
             b.setEnabled(False)
@@ -160,13 +160,17 @@ class JobRunnerMixin:
         # belonged to a different analysis entirely
         self._run_est = (self._est_s if est_s is self._KEEP_EST else est_s)
         est = (f"  [estimate ~{self._run_est:.0f}s]" if self._run_est
-               else "  [no estimate for this pass]")
+               else f"  [{est_why or 'no estimate for this pass'}]")
+        # the stage the engine has named (phases.py); None until it
+        # names one, and then units are a solver's, as they always were
+        self._stage = None
         self.log(f"START {label.rstrip(' …')}{est}")
         # the Log narrates the run: bring it forward while the
         # computation holds the stage (the result tab returns on DONE)
         self.tabs.setCurrentWidget(self.logview)
         self._phase_totals, self._phase_runs = {}, {}
         self._phase, self._phase_t0 = None, None
+        self._growth = None
         self._set_phase("preparing")
         self._tick.start()
         self.progress.show()
@@ -212,7 +216,7 @@ class JobRunnerMixin:
         self._thread.cancelled.connect(self._on_cancelled)
         # worker-side narration (pursuit rounds and the like) lands in
         # the Log through the queued signal -- never touch widgets there
-        self._thread.note.connect(lambda m: self.log(f"  {m}"))
+        self._thread.note.connect(self._on_note)
         self.worker_note = self._thread.note.emit
         self._thread.start()
 
@@ -324,6 +328,7 @@ class JobRunnerMixin:
         alone made the reader subtract; durations are what a report is
         actually about, and a phase entered twice (a backend fallback
         re-running the grid) accumulates rather than overwrites."""
+        self._flush_growth()
         now = time.monotonic()
         prev = getattr(self, "_phase", None)
         t0 = getattr(self, "_phase_t0", None)
@@ -335,12 +340,23 @@ class JobRunnerMixin:
         self._phase_t0 = now
         return dur
 
+    def _flush_growth(self) -> None:
+        """The one closing line for a phase whose total grew more than
+        once: how many times, and from what to what."""
+        g = getattr(self, "_growth", None)
+        self._growth = None
+        if g and g[3] > 1:
+            phase, first, last, n = g
+            self.log(f"  {phase} total grew {n} times in all, "
+                     f"{first} -> {last}")
+
     def _set_phase(self, phase, done=None, total=None):
         prev = getattr(self, "_phase", None)
         if phase != prev:                       # phase transitions only
             dur = self._close_phase()
             self._phase = phase
             self._phase_units = (done, total)
+            self._phase_done0 = done or 0       # units at entry (the rate)
             el = (time.monotonic() - self._t0) if self._t0 else 0.0
             # _run_est, NOT _est_s: the keep-set label prices the SOLVE
             # the ticks describe, and an advisory pass -- a margin
@@ -357,7 +373,8 @@ class JobRunnerMixin:
             # first transition's [took] suffix)
             if phase:
                 self.log(f"  phase: {phase} (at {el:.0f}s{tail}){took}")
-            if phase == "reconstructing" and prev == "evaluating" and dur:
+            if phase == "reconstructing" and prev == "evaluating" and dur \
+                    and self._solver_units():
                 # reconstruction is the DOMINANT phase (measured 90% of a
                 # sparse solve) and no cost model prices it. The learned
                 # ratio turns the end of evaluation into a real
@@ -367,12 +384,22 @@ class JobRunnerMixin:
             # same phase, more work: a growing total is a real event (a
             # pursuit round ended, a prime batch was queued) and used to
             # pass silently -- the 70/74 mystery. Name it in the Log.
+            # The first growth is logged with its reason; later ones
+            # are counted and summed up in one line when the phase ends
+            # (field report: a reactance pruning wrote one line per
+            # round, 72 of them).
             old = self._phase_units[1] if self._phase_units else None
             if total and old and total > old:
-                why = getattr(self, "_growth_reason", None) or (
-                    "the stop test has not passed, so the phase queued "
-                    "more work (another pursuit round or prime batch)")
-                self.log(f"  {phase} total {old} -> {total}: {why}")
+                g = getattr(self, "_growth", None)
+                if g is None or g[0] != phase:
+                    why = getattr(self, "_growth_reason", None) or (
+                        "the stop test has not passed, so the phase "
+                        "queued more work (another pursuit round or "
+                        "prime batch)")
+                    self.log(f"  {phase} total {old} -> {total}: {why}")
+                    self._growth = [phase, old, total, 1]
+                else:
+                    g[2], g[3] = total, g[3] + 1
             self._phase = phase
             self._phase_units = (done, total)
         self._refresh_progress()
@@ -414,10 +441,16 @@ class JobRunnerMixin:
         done, total = self._phase_units
         units = f" {done}/{total}" if total else ""
         live = self._live_est or self._run_est  # keep refinements across phases
-        if total and done:
-            frac = done / total
-            observed = el / frac                # projected total from data
-            w = frac                            # confidence grows with coverage
+        # the rate is this phase's: units done since it began over the
+        # seconds since it began. el / fraction counted everything
+        # before the phase as evaluation (a solve after a pursuit was
+        # projected as if the pursuit's minutes were part of it)
+        start = (self._phase_t0 - self._t0) if self._phase_t0 else 0.0
+        d0 = getattr(self, "_phase_done0", 0) or 0
+        if (total and done and done > d0 and el > start
+                and self._solver_units()):
+            observed = el + (total - done) * (el - start) / (done - d0)
+            w = done / total                    # confidence grows with coverage
             prior = self._run_est
             live = observed if not prior else (1 - w) * prior + w * observed
         elif live and el > live:
@@ -453,11 +486,41 @@ class JobRunnerMixin:
         the phase rather than hitting 100% and appearing to hang."""
         if total <= 0:
             return
+        if not self._solver_units():
+            # a named stage's own work (the pursuit's candidates): its
+            # end starts no reconstruction, the next stage names itself
+            self._set_phase(self._stage, done, total)
+            return
         if done >= total:                       # evaluation done; rebuild left
             # keep the time-driven bar running against the live estimate
             self._set_phase("reconstructing")
             return
         self._set_phase("evaluating", done, total)
+
+    def _solver_units(self) -> bool:
+        """Progress units are a solver's evaluations, followed by its
+        reconstruction, before the engine names a stage and in the
+        solving stage; in any other named stage they count that stage's
+        own work (phases.py)."""
+        from ..phases import SOLVING
+
+        return getattr(self, "_stage", None) in (None, SOLVING)
+
+    def _on_note(self, message: str) -> None:
+        """Worker narration: a stage name moves the bar (and the phase
+        change logs itself); anything else goes to the Log."""
+        from ..phases import SOLVING, parse
+
+        stage = parse(message)
+        if stage is None:
+            self.log(f"  {message}")
+            return
+        if stage == getattr(self, "_stage", None):
+            return
+        self._stage = stage
+        # the solving stage is entered by name; its units then take the
+        # solver's evaluating / reconstructing phases
+        self._set_phase(stage if stage != SOLVING else "solving")
 
     def _on_cancelled(self):
         self._tick.stop()
@@ -560,7 +623,10 @@ class JobRunnerMixin:
             r = getattr(_est.get_calibration(), "r_" + self._solve_key(), 1.0)
         except Exception:                        # pragma: no cover
             return
-        total = eval_s * (1.0 + r)
+        # what is left is the reconstruction, r times the evaluation just
+        # measured; whatever ran before the evaluation is already spent
+        el = (time.monotonic() - self._t0) if self._t0 else eval_s
+        total = el + r * eval_s
         if total > (self._live_est or 0):
             self._live_est = total
             self.log(f"  projected total ~{total:.0f}s "

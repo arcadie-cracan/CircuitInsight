@@ -76,20 +76,46 @@ def test_estimate_costs_the_symbolic_case(sess):
 
 # --------------------------------------------------------------- the guard
 
-def test_unbounded_solve_is_refused_not_hung(sess):
-    """A fully symbolic solve does not terminate (the paper says so, §IV). Refuse
-    it -- with the way out in the message -- rather than hang the caller."""
+def test_a_fully_symbolic_solve_over_its_budget_is_refused(sess):
+    """The expansion by minors prices keep=ALL, and the session pays the
+    reading of the answer after the solve: the guard holds both against the
+    budget, and refuses with the estimate and the way out."""
+    an = sess._analyzer_ready()
+    est = an.estimate_solve_time("VIND", "vout", ALL)
+    assert est.path == "expand" and est.convert_s > 0
+    whole = est.seconds + est.convert_s
+    # within the solve's own price, short of the reading: still refused
     with pytest.raises(SolveTooLarge) as ei:
-        sess.solve("VIND", "vout", ALL, max_seconds=1.0)
+        sess._guard_cost("VIND", "vout", ALL, (est.seconds + whole) / 2)
     msg = str(ei.value)
     assert "fully symbolic" in msg and "plan_keep" in msg
+    assert "max_seconds=None" in msg               # here it is the way out
+    sess._guard_cost("VIND", "vout", ALL, 2 * whole)      # must not raise
 
 
-def test_keep_all_refused_even_with_no_budget(sess):
-    """max_seconds=None means 'no cap', not 'run the impossible'. keep=ALL cannot
-    finish, so there is no sense in which the caller wanted it to proceed."""
-    with pytest.raises(SolveTooLarge):
-        sess.solve("VIND", "vout", ALL, max_seconds=None)
+def test_a_priced_fully_symbolic_solve_runs_with_no_budget(sess):
+    """max_seconds=None means 'no cap'. The 5T OTA's symbol space is 2.8e14,
+    which the fraction-field determinant never finished; the expansion by
+    minors answers in a fraction of a second, so the guard lets it run."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r = sess.solve("VIND", "vout", ALL, max_seconds=None)
+    assert is_all(r.keep) and r.n_terms > 1000
+
+
+def test_a_declined_plan_is_refused_even_with_no_budget(sess, monkeypatch):
+    """When the expansion declines the matrix, the fraction-field determinant
+    is all that is left, and it does not finish at this size: no budget makes
+    it worth starting, so the message offers no max_seconds=None."""
+    from circuitinsight.engine import polydet
+
+    monkeypatch.setattr(polydet, "MAX_MINORS", 3)
+    assert sess._analyzer_ready().estimate_solve_time(
+        "VIND", "vout", ALL).path == "direct"
+    with pytest.raises(SolveTooLarge) as ei:
+        sess._guard_cost("VIND", "vout", ALL, None)
+    msg = str(ei.value)
+    assert "declines" in msg and "max_seconds" not in msg
 
 
 def test_a_slow_hybrid_solve_is_NOT_refused_by_default(sess):
@@ -175,15 +201,15 @@ def test_numeric_result_is_not_served_for_a_symbolic_request(sess):
 
     With `tuple(keep or ())` both hashed to (), so the second call was served the
     cached NUMERIC result -- silently answering a different question. Now the
-    keys differ, so the symbolic request is a genuine (and here, refused) solve.
+    keys differ, so the symbolic request is a genuine solve of its own.
     """
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         numeric = sess.solve("VIND", "vout", [])
-    assert numeric.keep == []
-
-    with pytest.raises(SolveTooLarge):           # NOT the cached numeric Result
-        sess.solve("VIND", "vout", ALL, max_seconds=1.0)
+        assert numeric.keep == []
+        symbolic = sess.solve("VIND", "vout", ALL)
+    assert symbolic is not numeric               # NOT the cached numeric Result
+    assert is_all(symbolic.keep) and symbolic.n_terms > numeric.n_terms
 
 
 def test_result_records_which_mode_produced_it(sess):

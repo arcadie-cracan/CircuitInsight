@@ -33,6 +33,15 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from . import tianreads
+# re-exported: the closed-loop verdict lives below the ledger, in
+# analysis.stability, so that loophealth and hurwitz need not import
+# the ledger; the stamp table lives in analysis.stamps
+from .stability import _closed_loop_roots  # noqa: F401
+from .stability import stability_certificate
+from .stamps import collect_stamps as _collect_stamps
+from .stamps import stamp_dY as _kfac
+
 
 def _fold(x):
     """Angular distance form: fold to (-180, 180]."""
@@ -267,15 +276,22 @@ class MarginLedger:
 
 def merge_doublets(entries, *, tol: float = 1e-5):
     """Merge COINCIDENT pole/zero couples into net-zero "doublet"
-    entries. The Tian combine lifts T by det(A)^2: by Desnanot-Jacobi
-    the denominator is det^2 + (N_A - N_D) det + 2 det M_2, so det(A)
-    divides numerator and denominator alike and every closed-loop mode
-    rides along as an ALGEBRAIC ghost -- a pole and zero at the same
-    spot whose shares cancel identically at any operating point. The
-    merge is root-distance-gated at `tol` RELATIVE, tight enough that a
-    PHYSICAL near-doublet (a mirror pole shadowed by a transmission
-    zero, percent-level spacing -- the mfm fragility case) stays two
-    visible lines."""
+    entries: ALGEBRAIC ghosts, a pole and a zero at the same spot whose
+    shares cancel identically at any operating point.
+
+    The quadratic Tian form of loopgain.tian_combine produces them. By
+    Desnanot-Jacobi its denominator is det^2 + (N_A - N_D) det
+    + 2 det M_2, so det A divides numerator and denominator alike and
+    every closed-loop mode rides along as a ghost. loop_gain solves
+    the linear form -N/(Dt - N) instead, as one job cancelled by one
+    gcd, so a T it returns carries no ghost and this merge does not
+    fire on it. It stays as the safety net for a T assembled through
+    tian_combine, or by any path that skips the cancellation.
+
+    The merge is root-distance-gated at `tol` RELATIVE, tight enough
+    that a PHYSICAL near-doublet stays two visible lines: a mirror pole
+    shadowed by a transmission zero at percent-level spacing, the mfm
+    fragility case."""
     poles = [e for e in entries if e.kind == "pole" and e.roots]
     zeros = [e for e in entries if e.kind == "zero" and e.roots]
     pz = {id(e) for e in poles} | {id(e) for e in zeros}
@@ -357,17 +373,22 @@ def _pair_near_doublets(entries, tol: float):
 
 def attribute_ledger(led: MarginLedger, system, *,
                      tol: float = 1e-3) -> MarginLedger:
-    """L-B: name the node that OWNS each mode among the entries. Only
-    an entry whose root IS a natural frequency of the system -- det(A)
-    root -- has a modal identity that participation
-    (compensate.pole_participation) can localize; on a Tian loop gain
-    those are exactly the ghost doublets (see merge_doublets), so a
-    cancelling couple at least says WHICH closed-loop mode it is. The
-    remaining true loop-gain poles are roots of the minor combination
-    2 M_2 + (N_A - N_D) + det -- provably not the modes of any single
-    network -- and stay unmapped BY DESIGN; naming them would invent
-    physics. Zeros belong to the injection and read ports and stay
-    unmapped for the same reason."""
+    """L-B: name the node that OWNS each mode among the entries.
+
+    Only an entry whose root IS a natural frequency of the system, a
+    root of det A, has a modal identity that the participation of
+    compensate.pole_participation can localize. The poles of the
+    linear-form loop gain are the roots of Dt - N once the common
+    factor is cancelled, N = Np_v - Nb_p - 2 W a combination of two
+    cofactors and one second-order minor. In general those are not the
+    modes of any single network, so they stay unmapped BY DESIGN:
+    naming them would invent physics. A pole of T that does sit within
+    `tol` of a natural frequency is named; this is rare, but the folded
+    cascode has one. A ghost doublet of a quadratic-form T, see
+    merge_doublets, is a root of det A by construction, so a
+    cancelling couple at least says WHICH closed-loop mode it is.
+    Zeros belong to the injection and read ports and stay unmapped for
+    the same reason."""
     from .compensate import pole_participation
 
     cands = [e for e in led.entries
@@ -488,122 +509,15 @@ def compare_ledgers(ledgers, labels, *, ref_index: int = 0,
             "gm": [x.gm_db for x in ledgers]}
 
 
-def _collect_stamps(system, primitives, alias):
-    """Per-SYMBOL rank-one stamp patterns (kind, a, b), numeric values
-    and metadata -- every parameter kind enters A as k(theta, s) a b^T,
-    and matched devices share a symbol whose stamps sum. Shared by the
-    element ledger (L-C) and the singularity root sensitivities (L-G). Returns
-    (stamps, vals, meta); meta[name] = {"insts", "param", "explicit"},
-    where explicit marks a param-less netlist component (R, C, L) --
-    the OP-INVARIANT knobs, as opposed to device model parameters
-    that track bias and geometry."""
-    from ..engine.mna import symbol_name
-
-    dim = system.A.rows
-    nidx = system.node_index
-
-    def _inc(na, nb):
-        v = np.zeros(dim)
-        i = nidx.get(na)
-        j = nidx.get(nb)
-        if i is not None:
-            v[i] += 1.0
-        if j is not None:
-            v[j] -= 1.0
-        return v
-
-    stamps: dict[str, list] = {}
-    vals: dict[str, float] = {}
-    meta: dict[str, dict] = {}
-    for p in primitives:
-        if p.kind not in ("r", "g", "c", "vccs", "cx", "l", "vcvs"):
-            continue
-        name = symbol_name(p, alias)
-        val = system.values.get(name)
-        if val is None or val == 0:
-            continue
-        m = meta.setdefault(name, {"insts": set(), "param": p.param})
-        m["insts"].add(p.inst)
-        if p.kind in ("r", "g", "c"):
-            a = _inc(p.nodes[0], p.nodes[1])
-            b = a
-        elif p.kind in ("vccs", "cx"):
-            a = _inc(p.nodes[0], p.nodes[1])       # output pair, rows
-            b = _inc(p.nodes[2], p.nodes[3])       # control pair, cols
-        else:                                      # l, vcvs: branch row
-            a = np.zeros(dim)
-            a[system.branch_index[p.inst]] = 1.0
-            b = a if p.kind == "l" else _inc(p.nodes[2], p.nodes[3])
-        stamps.setdefault(name, []).append((p.kind, a, b, p.inst))
-        vals[name] = val
-    for m in meta.values():
-        m["insts"] = tuple(sorted(m["insts"]))
-        m["explicit"] = m["param"] == ""
-    return stamps, vals, meta
-
-
-def _kfac(kind, s, val):
-    """dY/dtheta of one stamp at complex s."""
-    if kind in ("c", "cx"):
-        return s
-    if kind in ("g", "vccs"):
-        return 1.0
-    if kind == "r":
-        return -1.0 / (val * val)
-    if kind == "l":
-        return -s
-    return -1.0                                    # vcvs
-
-
-def _combine_dT(B, D, A_, C, dB, dD, dA, dC):
-    """dT through the Tian combine: Dn = N + 1, so dT = dN/(N+1)^2."""
-    Dn = 2 * (B * C - A_ * D) + A_ - D + 1
-    dN = (1 - 2 * D) * dA + 2 * C * dB + 2 * B * dC - (2 * A_ + 1) * dD
-    return dN / (Dn * Dn)
-
-
-def _dT_by_symbol(stamps, vals, s, Minv, xv, xi, ib, ip) -> dict:
-    """dT/dtheta per symbol from one solve set at complex s."""
-    B = -xv[ib]
-    D = xv[ip]
-    A_ = -xi[ib]
-    C = xi[ip]
-    out = {}
-    for name, ss in stamps.items():
-        dxv_ib = dxv_ip = dxi_ib = dxi_ip = 0j
-        for kind, a, b, _inst in ss:
-            k = _kfac(kind, s, vals[name])
-            u = Minv @ a
-            cv = k * (b @ xv)
-            ci = k * (b @ xi)
-            dxv_ib -= cv * u[ib]
-            dxv_ip -= cv * u[ip]
-            dxi_ib -= ci * u[ib]
-            dxi_ip -= ci * u[ip]
-        out[name] = _combine_dT(B, D, A_, C, -dxv_ib, dxv_ip,
-                                -dxi_ib, dxi_ip)
-    return out
-
-
 def _tian_context(system, probe: str):
-    """A(s) evaluator, its s-derivative Q, and the probe rows -- the
-    arbitrary-COMPLEX-s twin of the LoopGainUpdater constructor, for
-    evaluating the Tian reads AT a root rather than on the axis."""
-    import sympy as sp
-
-    from ..engine.mna import S
-    from .compensate import _numeric_A
-
-    A_v = _numeric_A(system)
-    fn = sp.lambdify(S, A_v, "numpy")
-    Q = np.array(A_v.diff(S).tolist(), dtype=complex)
-    ib = system.branch_index[probe]
-    ip = None
-    for i in range(len(system.node_index)):
-        if system.A[i, ib] == 1:
-            ip = i
-            break
-    return fn, Q, ib, ip
+    """(fn, Q, ib, ip): the numeric A(s) as a function of complex s, its
+    s-derivative Q, the probe's branch row and the row its read C is
+    taken on -- the arbitrary-COMPLEX-s twin of the LoopGainUpdater
+    constructor, for evaluating the Tian reads AT a root rather than on
+    the axis. tianreads.numeric_context builds it and checks the
+    probe's 0-V branch is closed, which reading C on row p needs."""
+    fn, Q, rows = tianreads.numeric_context(system, probe)
+    return fn, Q, rows.ib, rows.c
 
 
 def _respell_sym(sym: str, hot: dict) -> str:
@@ -636,11 +550,18 @@ def _respell_to(sym: str, inst: str) -> str:
     return sym if own == tgt else f"{head}_{tgt}"
 
 
+#: a pole or zero that moves the phase at f_u by less than this, and the
+#: gain at f_180 by less than ROOT_SENS_MIN_MAG_DB, keeps no root
+#: sensitivities: the readout stays about the margin
+ROOT_SENS_MIN_PHASE_DEG = 2.0
+ROOT_SENS_MIN_MAG_DB = 0.5
+
+
 def attach_root_sensitivities(led: MarginLedger, system, primitives, probe: str, *,
                   alias=None, top: int | None = None,
                   complexity: int = 1,
-                  min_phase_deg: float = 2.0,
-                  min_mag_db: float = 0.5) -> MarginLedger:
+                  min_phase_deg: float = ROOT_SENS_MIN_PHASE_DEG,
+                  min_mag_db: float = ROOT_SENS_MIN_MAG_DB) -> MarginLedger:
     """L-G: the per-element ROOT SENSITIVITIES of each margin-relevant singularity (semi-relative, x ds/dx) --
     attribution by sensitivity, which works where modal identity
     cannot (the minor-combination poles). For any simple root x of T,
@@ -668,12 +589,8 @@ def attach_root_sensitivities(led: MarginLedger, system, primitives, probe: str,
                       and abs(e.mag_db) >= min_mag_db))]
     if not stamps or not cands:
         return led
-    fn, Q, ib, ip = _tian_context(system, probe)
-    dim = Q.shape[0]
-    zv = np.zeros(dim, complex)
-    zv[ib] = 1.0
-    zi = np.zeros(dim, complex)
-    zi[ip] = 1.0
+    fn, Q, rows = tianreads.numeric_context(system, probe)
+    ib, ip = rows.ib, rows.c
     for e in cands:
         x = max(e.roots, key=lambda r: r.imag)
         # a DETERMINISTIC small offset off the root: at a pole the two
@@ -683,16 +600,10 @@ def attach_root_sensitivities(led: MarginLedger, system, primitives, probe: str,
         # relative keeps every read finite and costs O(1e-6) accuracy
         s0 = 2 * np.pi * complex(x) * (1.0 + 1e-6)
         M = np.linalg.inv(np.asarray(fn(s0), complex))
-        xv = M @ zv
-        xi = M @ zi
-        B = -xv[ib]
-        D = xv[ip]
-        A_ = -xi[ib]
-        C = xi[ip]
-        dxv = -(M @ (Q @ xv))
-        dxi = -(M @ (Q @ xi))
-        T_s = _combine_dT(B, D, A_, C, -dxv[ib], dxv[ip],
-                          -dxi[ib], dxi[ip])
+        xv, xi = tianreads.columns(M, rows)
+        r0 = tianreads.reads(xv, xi, rows)
+        T_s = tianreads.combine_dT(
+            *r0, *tianreads.s_partials(M, Q, xv, xi, rows))
         if T_s == 0:
             continue
         rsens = []
@@ -705,23 +616,16 @@ def attach_root_sensitivities(led: MarginLedger, system, primitives, probe: str,
             # group on the schematic was misleading
             per: dict = {}
             for kind, a, b, inst in ss:
-                k = _kfac(kind, s0, vals[name])
-                u = M @ a
-                cv = k * (b @ xv)
-                ci = k * (b @ xi)
-                d = per.setdefault(inst, [0j, 0j, 0j, 0j])
-                d[0] -= cv * u[ib]
-                d[1] -= cv * u[ip]
-                d[2] -= ci * u[ib]
-                d[3] -= ci * u[ip]
+                tianreads.stamp_partials(
+                    M, xv, xi, rows, _kfac(kind, s0, vals[name]), a, b,
+                    per.setdefault(inst, [0j, 0j, 0j, 0j]))
             tot = [sum(d[k2] for d in per.values()) for k2 in range(4)]
-            T_th = _combine_dT(B, D, A_, C, -tot[0], tot[1],
-                               -tot[2], tot[3])
+            T_th = tianreads.combine_dT(*r0, *tianreads.partial_reads(tot))
             S_rel = vals[name] * (-T_th / T_s) / s0   # %/% (complex)
             if not np.isfinite(S_rel) or S_rel == 0:
                 continue          # zero sensitivity is not a contributor
-            parts = {i2: abs(_combine_dT(B, D, A_, C, -d[0], d[1],
-                                         -d[2], d[3]))
+            parts = {i2: abs(tianreads.combine_dT(
+                         *r0, *tianreads.partial_reads(d)))
                      for i2, d in per.items()}
             pmax = max(parts.values()) or 1.0
             hot = tuple(sorted(i2 for i2, v in parts.items()
@@ -1074,6 +978,127 @@ def margin_equation_names(eq) -> list[str]:
     return out
 
 
+def _theta_def_tex(nm, t) -> str:
+    """A term's phase as written: arctan(f_u/f) for a real root, and for
+    a pair the second-order form directly in frequencies (u = f_u/f
+    folded in), 2 zeta f_u f / (f^2 - f_u^2), at its zeta."""
+    if t["pair"]:
+        return (rf"\arctan\frac{{2\zeta_{{{nm}}} f_u f_{{{nm}}}}}"
+                rf"{{f_{{{nm}}}^2 - f_u^2}}"
+                rf"\Big|_{{\zeta_{{{nm}}}={t['zeta']:.2f}}}")
+    return rf"\arctan(f_u/f_{{{nm}}})"
+
+
+def _term_freq_tex(nm, t, tx) -> str:
+    """A term's frequency: the certified formula with its value and the
+    exact root, or the exact root with what the jet could read of it,
+    and the named zeta when one certifies."""
+    if t["estimate"] is not None:
+        # the parens anchor the term to its EXACT root -- the value the
+        # subscripts sort by and the Sensitivities table lists -- with
+        # the SIGNED deviation of the named formula (field request:
+        # estimate values alone can read out of order inside their
+        # error bars)
+        est = t["estimate"]
+        dev = (est["f_est_hz"] - t["f0_hz"]) / t["f0_hz"]
+        out = (rf"\htmlData{{froot={nm}}}{{f_{{{nm}}}}}"
+               rf" \approx {_estimate_tex(est, tx)}"
+               rf" = {_ftex(est['f_est_hz'])}"
+               rf"\;({_ftex(t['f0_hz'])}\ {dev:+.0%})"
+               .replace("%", r"\%"))
+    else:
+        out = (rf"\htmlData{{froot={nm}}}{{f_{{{nm}}}}}"
+               rf" = {_ftex(t['f0_hz'])}"
+               rf"\;(\text{{exact}})")
+        pa = t.get("partial")
+        if pa is not None:
+            # structure, not a value: what the jet could read of this
+            # root, and how much of the root it accounts for
+            short = (rf"\;\times{pa['prefactor']:.2f}"
+                     if pa["prefactor"] else "")
+            # the aggregate is tagged with the TERM name, so a click on
+            # G_eff lands on the same row an f_p click would -- one
+            # identity for the root, three ways in
+            out += (rf",\quad \text{{reads }} {pa['tex'](tx, nm)}"
+                    rf"{short}")
+    ze = t.get("zeta_estimate")
+    if ze is not None:
+        zdev = ((ze["zeta_est"] - t["zeta"]) / t["zeta"]
+                if t.get("zeta") else ze["err"])
+        out += (rf",\quad \zeta_{{{nm}}} \approx {ze['tex'](tx)}"
+                rf" = {ze['zeta_est']:.2f}"
+                rf"\;({t['zeta']:.2f}\ {zdev:+.0%})"
+                .replace("%", r"\%"))
+    return out
+
+
+def _fu_tex(eq) -> str:
+    if eq["fu_est"] is not None:
+        fe = eq["fu_est"]
+        fdev = ((fe["f_est_hz"] - eq["f_unity_hz"])
+                / eq["f_unity_hz"])
+        return (rf"f_u \approx T_0 f_{{p1}}"
+                rf" = {_ftex(fe['f_est_hz'])}"
+                + rf"\;({_ftex(eq['f_unity_hz'])}\ {fdev:+.0%})"
+                .replace("%", r"\%"))
+    return (rf"f_u = {_ftex(eq['f_unity_hz'])}"
+            rf"\;(\text{{exact}})")
+
+
+def margin_equation_table_latex(eq, texer=None) -> list[str]:
+    """The equation as a table the eye can run down: f_u first, which
+    every term references, then one row per term -- the phase term, its
+    arctan form, its signed exact share in degrees, its frequency --
+    with the DC anchor on top and the folded remainder below, so the
+    degree column sums to the exact PM in the bottom row, with the
+    named formulas' prediction beside it. Each theta is a link, as in
+    the line form. `texer` as in margin_equation_latex."""
+    tx = texer or (lambda n: rf"\mathrm{{{n}}}")
+    names = margin_equation_names(eq)
+    anchor = (rf"{'-' if eq['anchor_deg'] < 0 else '+'}180^\circ")
+    t0 = (rf"T_0 = {eq['t0_db']:+.1f}\,\mathrm{{dB}}"
+          if eq["t0_db"] is not None else "")
+    # each term's part of the phase the loop has lost below 180 deg,
+    # as a percent and a bar: a pole's loss is red, a zero's gain green
+    loss = 180.0 - eq["pm_exact_deg"]
+    rows = [r"&&\text{share}&\text{of the loss}&\text{frequency}",
+            rf"\arg T_0&&{anchor}&&{t0}"]
+    for nm, t in zip(names, eq["terms"]):
+        sign = "+" if t["sign"] > 0 else "-"
+        deg = t["sign"] * t["theta_exact_deg"]
+        rows.append(rf"{sign}\,\htmlData{{term={nm}}}{{\theta_{{{nm}}}}}"
+                    rf"&= {_theta_def_tex(nm, t)}"
+                    rf"&{deg:+.1f}^\circ"
+                    rf"&{_loss_bar_tex(deg, loss)}"
+                    rf"&{_term_freq_tex(nm, t, tx)}")
+    if abs(eq["rest_deg"]) >= 0.05:
+        rows.append(rf"\text{{smaller terms}}&&{eq['rest_deg']:+.1f}^\circ"
+                    rf"&{_loss_bar_tex(eq['rest_deg'], loss)}&")
+    # the degree column holds the exact shares, so it sums to the exact
+    # PM; the named formulas' prediction stands beside it
+    total = (rf"\mathrm{{PM}}&=&{eq['pm_exact_deg']:.1f}^\circ&"
+             rf"&\text{{the named formulas give }}"
+             rf"{eq['pm_pred_deg']:.1f}^\circ")
+    table = (r"\begin{array}{llrll}" + r"\\".join(rows)
+             + r"\\ \hline " + total + r"\end{array}")
+    return [_fu_tex(eq), table]
+
+
+def _loss_bar_tex(deg: float, loss: float) -> str:
+    """A term's part of the phase lost below 180 deg as KaTeX: a bar of
+    up to 3 em and the percent. A term that adds phase, a zero's, has a
+    negative part and a green bar. Empty when the loop has lost no
+    phase to share out."""
+    if abs(loss) < 1e-9:
+        return ""
+    part = -deg / loss
+    width = min(abs(part), 1.0) * 3.0
+    color = "#2e8b57" if part < 0 else "#c0392b"
+    bar = (rf"\textcolor{{{color}}}{{\rule{{{width:.2f}em}}{{0.6em}}}}"
+           if width >= 0.01 else "")
+    return rf"{bar}\;{100 * part:+.0f}\%"
+
+
 def margin_equation_latex(eq, texer=None) -> list[str]:
     """The equation as KaTeX lines. `texer` maps a symbol name to its
     LaTeX (the GUI passes view.symbol_tex with the session aliases);
@@ -1094,70 +1119,13 @@ def margin_equation_latex(eq, texer=None) -> list[str]:
              + rf" = {eq['pm_pred_deg']:.1f}^\circ"
              + rf"\quad(\text{{exact }}{eq['pm_exact_deg']:.1f}^\circ)"]
     for nm, t in zip(names, eq["terms"]):
-        if t["pair"]:
-            # the second-order form written directly in frequencies
-            # (u = f_u/f folded in): 2 zeta f_u f / (f^2 - f_u^2)
-            th = (rf"\htmlData{{termdef={nm}}}{{\theta_{{{nm}}}}} = \arctan"
-                  rf"\frac{{2\zeta_{{{nm}}} f_u f_{{{nm}}}}}"
-                  rf"{{f_{{{nm}}}^2 - f_u^2}}"
-                  rf"\Big|_{{\zeta_{{{nm}}}={t['zeta']:.2f}}}"
-                  rf" = {t['theta_exact_deg']:.1f}^\circ")
-        else:
-            th = (rf"\htmlData{{termdef={nm}}}{{\theta_{{{nm}}}}}"
-                  rf" = \arctan(f_u/f_{{{nm}}})"
-                  rf" = {t['theta_exact_deg']:.1f}^\circ")
-        if t["estimate"] is not None:
-            # the parens anchor the term to its EXACT root -- the
-            # value the subscripts sort by and the Sensitivities
-            # table lists -- with the SIGNED deviation of the named
-            # formula (field request: estimate values alone can read
-            # out of order inside their error bars)
-            est = t["estimate"]
-            dev = (est["f_est_hz"] - t["f0_hz"]) / t["f0_hz"]
-            th += (rf",\quad \htmlData{{froot={nm}}}{{f_{{{nm}}}}}"
-                   rf" \approx {_estimate_tex(est, tx)}"
-                   rf" = {_ftex(est['f_est_hz'])}"
-                   rf"\;({_ftex(t['f0_hz'])}\ {dev:+.0%})"
-                   .replace("%", r"\%"))
-        else:
-            th += (rf",\quad \htmlData{{froot={nm}}}{{f_{{{nm}}}}}"
-                   rf" = {_ftex(t['f0_hz'])}"
-                   rf"\;(\text{{exact}})")
-            pa = t.get("partial")
-            if pa is not None:
-                # structure, not a value: what the jet could read of
-                # this root, and how much of the root it accounts for
-                short = (rf"\;\times{pa['prefactor']:.2f}"
-                         if pa["prefactor"] else "")
-                # the aggregate is tagged with the TERM name, so a
-                # click on G_eff lands on the same row an f_p click
-                # would -- one identity for the root, three ways in
-                th += (rf",\quad \text{{reads }} {pa['tex'](tx, nm)}"
-                       rf"{short}")
-        ze = t.get("zeta_estimate")
-        if ze is not None:
-            zdev = ((ze["zeta_est"] - t["zeta"]) / t["zeta"]
-                    if t.get("zeta") else ze["err"])
-            th += (rf",\quad \zeta_{{{nm}}} \approx {ze['tex'](tx)}"
-                   rf" = {ze['zeta_est']:.2f}"
-                   rf"\;({t['zeta']:.2f}\ {zdev:+.0%})"
-                   .replace("%", r"\%"))
-        lines.append(th)
+        lines.append(rf"\htmlData{{termdef={nm}}}{{\theta_{{{nm}}}}} = "
+                     + _theta_def_tex(nm, t)
+                     + rf" = {t['theta_exact_deg']:.1f}^\circ"
+                     + r",\quad " + _term_freq_tex(nm, t, tx))
     # every theta references f_u, so its line comes FIRST, right
     # after the sum
-    if eq["fu_est"] is not None:
-        fe = eq["fu_est"]
-        fdev = ((fe["f_est_hz"] - eq["f_unity_hz"])
-                / eq["f_unity_hz"])
-        fu_line = (
-            rf"f_u \approx T_0 f_{{p1}}"
-            rf" = {_ftex(fe['f_est_hz'])}"
-            + rf"\;({_ftex(eq['f_unity_hz'])}\ {fdev:+.0%})"
-            .replace("%", r"\%"))
-    else:
-        fu_line = (rf"f_u = {_ftex(eq['f_unity_hz'])}"
-                   rf"\;(\text{{exact}})")
-    lines.insert(1, fu_line)
+    lines.insert(1, _fu_tex(eq))
     # the anchor as its own definition line: T0 is the DC loop gain
     # the sums start from -- +180 deg into the phase, its dB into the
     # gain-margin budget
@@ -1238,12 +1206,11 @@ def margin_sensitivities(system, primitives, probe: str, led, *,
     ledger: L-A/L-B say what dynamics set PM and GM, this says which
     design variables move them, exactly, with no re-solve.
 
-    Every parameter kind stamps rank-one: theta enters A as
-    k(theta, s) a b^T (a = b for a passive pair; output/control
-    incidences for vccs and cx; branch rows for l and vcvs), so
-    dx/dtheta = -k (b.x) A^-1 a from the SAME cached per-frequency
-    solves the compensation updater holds. The Tian combine obliges:
-    its denominator is its numerator plus one, so dT = dN / (N + 1)^2.
+    Every parameter kind stamps rank-one, analysis.stamps: theta
+    enters A as k(theta, s) a b^T, so dx/dtheta = -k (b.x) A^-1 a from
+    the SAME cached per-frequency solves the compensation updater
+    holds. The Tian combine obliges: T = 1 - 1/Dn, so dT = dDn / Dn^2,
+    tianreads.combine_dT.
 
     Both margin derivatives carry the IMPLICIT term -- the crossing
     itself moves: dPM = dphi/dtheta + (dphi/dlnf) dlnf_u/dtheta with
@@ -1273,9 +1240,10 @@ def margin_sensitivities(system, primitives, probe: str, led, *,
         return []
 
     def _dT(m):
-        return _dT_by_symbol(stamps, vals, 2j * np.pi * upd.freqs[m],
-                             upd.Minv[m], upd.xv[m], upd.xi[m],
-                             upd.ib, upd.ip)
+        return tianreads.dT_by_symbol(stamps, vals,
+                                      2j * np.pi * upd.freqs[m],
+                                      upd.Minv[m], upd.xv[m], upd.xi[m],
+                                      upd.rows)
 
     rows = {name: {"symbol": name, "value": vals[name],
                    "insts": meta[name]["insts"],
@@ -1314,168 +1282,6 @@ def margin_sensitivities(system, primitives, probe: str, led, *,
     out.sort(key=lambda r: -(abs(r["dpm_deg_per_pct"])
                              if r["dpm_deg_per_pct"] is not None
                              else abs(r["dgm_db_per_pct"] or 0.0)))
-    return out
-
-
-def _closed_loop_roots(tf, raw_n, raw_d) -> np.ndarray:
-    """Roots of D - N (rad/s), the closed-loop poles in the ledger's
-    convention, from the MINIMAL form of T.
-
-    The assembled Tian loop gain is not minimal: its numerator and
-    denominator share the closed-loop determinant (both are closed-loop
-    responses of the probed system), so D - N of the raw rational is that
-    determinant SQUARED up to artifact factors -- every closed-loop pole
-    counted twice (field case: a 26-node LDO read 4 right-half-plane
-    poles where its supply-to-output transfer, rooted exactly, has one
-    pair). Converting the raw coefficients to float64 first was worse
-    still: the ladder's far ends underflow and the truncated difference
-    grows spurious right-half-plane roots on a stable loop.
-
-    So: take the minimal zeros and poles (exact rooting, artifact pairs
-    cancelled), work in sigma = s/w0 with w0 the geometric mean of the
-    poles so no product overflows, fix the minimal numerator's gain by
-    matching T at sigma = j (an exact-coefficient read, independent of
-    the rooting), and root prod(sigma - p) - k prod(sigma - z). Falls
-    back to the raw D - N, formed in sympy and rooted with scaled_roots,
-    when the exact minimal route is not available."""
-    import sympy as sp
-
-    from ..engine.mna import scaled_roots
-
-    zeros, poles = tf._minimal_pz
-    if getattr(tf, "_minimal_exact", False) and len(poles):
-        poles = np.asarray(poles, complex)
-        zeros = np.asarray(zeros, complex)
-        w0 = float(np.exp(np.mean(np.log(np.abs(poles[np.abs(poles) > 0])))))
-        ps, zs = poles / w0, zeros / w0
-        t_j = complex(np.asarray(tf.numeric_hp([w0 / (2 * np.pi)]))[0])
-        k = t_j * np.prod(1j - ps) / np.prod(1j - zs)
-        if abs(k.imag) <= 1e-6 * abs(k):
-            k = k.real
-        pd = np.atleast_1d(np.poly(ps))
-        pn = k * np.atleast_1d(np.poly(zs) if len(zs) else np.ones(1))
-        pn = np.concatenate([np.zeros(len(pd) - len(pn)), pn])
-        return np.roots(pd - pn) * w0
-    cn = [sp.sympify(c) for c in raw_n]
-    cd = [sp.sympify(c) for c in raw_d]
-    width = max(len(cn), len(cd))
-    cn = [sp.Integer(0)] * (width - len(cn)) + cn
-    cd = [sp.Integer(0)] * (width - len(cd)) + cd
-    return np.asarray(scaled_roots([a - b for a, b in zip(cd, cn)]))
-
-
-def stability_certificate(tf, *, f=None, m=None, acc=None, fu=None,
-                          rel_tol: float = 1e-7) -> dict:
-    """L-J: is the loop stable, and do its margins say so?
-
-    The Bode margins answer a question only a loop with one unity
-    crossing, one critical-phase crossing and no right-half-plane pole
-    is asking. Beleca, Plesa, Onet and Neag (ROMJIST 2022) show the
-    rest: a conditionally stable loop reads a negative gain margin and
-    a healthy phase margin and is stable; a loop with a pole at the
-    origin or in the right half-plane reads a positive phase margin
-    and is unstable. Their criteria -- the phase crosses the critical
-    line an EVEN number of times below f_u, the gain margin is
-    undefined when the Nyquist curve cuts the critical axis more than
-    once, and otherwise the encirclement count against the open-loop
-    RHP poles -- are what this certificate reports. The verdict itself
-    does not need the Nyquist plot: the loop gain is a known rational,
-    so the closed-loop poles are the roots of D(s) - N(s) -- the
-    ledger's convention has arg T(0) = 180 and the critical point at
-    +1 -- and the loop is stable exactly when none sits in the right
-    half-plane. The Nyquist count then follows as Z - P, and the Bode
-    diagnostics say why the margins did or did not mislead.
-
-    `f`, `m`, `acc`, `fu` are the ledger's own grid, magnitude in dB,
-    continuous phase in degrees and refined unity crossing; without
-    them only the exact verdict and the encirclement count are given.
-    Returns {verdict, closed_loop_rhp, closed_loop_rhp_hz (the offending
-    closed-loop poles, Hz), rhp_poles, origin_poles, encirclements_cw,
-    unity_crossings, axis_cuts, cuts_before_fu, parity, gm_defined,
-    bode_applies, reason}."""
-    # N and D on ONE scale: the tf's own float path normalizes each
-    # polynomial by its largest coefficient, which is fine for roots
-    # of either and loses exactly the gain that D - N depends on
-
-    # the roots are the cost; cached on the TransferFunction so the
-    # loop-gain readout and the ledger root the same T once
-    # (dataclasses.replace with new values makes a new instance)
-    closed = getattr(tf, "__dict__", {}).get("_closed_loop_roots")
-    if closed is None:
-        ex = tf._exact_coeffs
-        if ex is not None:
-            raw_n, raw_d = ex
-        else:
-            n, d = tf.num_den
-            subs = tf._subs_map()
-            raw_n = [c.xreplace(subs) for c in n.all_coeffs()]
-            raw_d = [c.xreplace(subs) for c in d.all_coeffs()]
-        closed = _closed_loop_roots(tf, raw_n, raw_d)
-        try:
-            tf.__dict__["_closed_loop_roots"] = closed
-        except AttributeError:                       # no instance dict
-            pass
-    big = float(np.max(np.abs(closed))) if len(closed) else 1.0
-    z = int(np.sum(closed.real > rel_tol * np.maximum(np.abs(closed),
-                                                       1e-12 * big)))
-    poles = np.asarray(tf.poles(), complex)
-    big_p = float(np.max(np.abs(poles))) if len(poles) else 1.0
-    origin = int(np.sum(np.abs(poles) <= 1e-12 * big_p))
-    p = int(np.sum(poles.real > rel_tol * np.maximum(np.abs(poles),
-                                                     1e-12 * big_p)))
-    rhp_hz = [complex(r) / (2 * np.pi) for r in closed
-              if r.real > rel_tol * max(abs(r), 1e-12 * big)]
-    out = {"verdict": "stable" if z == 0 else "unstable",
-           "closed_loop_rhp": z, "closed_loop_rhp_hz": rhp_hz,
-           "rhp_poles": p, "origin_poles": origin,
-           "encirclements_cw": z - p,
-           "unity_crossings": None, "axis_cuts": None,
-           "cuts_before_fu": None, "parity": None,
-           "gm_defined": None, "bode_applies": None}
-    why = []
-    if z:
-        why.append(f"the closed loop has {z} right-half-plane "
-                   f"pole{'s' if z > 1 else ''}")
-    else:
-        why.append("the closed loop has no right-half-plane pole")
-    if p or origin:
-        turns = p - z
-        why.append(f"T has {p} right-half-plane and {origin} origin "
-                   f"pole{'s' if p + origin > 1 else ''}, so the Bode "
-                   f"margins do not decide; by Nyquist the critical point "
-                   f"is encircled {abs(turns)} time"
-                   f"{'s' if abs(turns) != 1 else ''} "
-                   f"{'counter-clockwise' if turns > 0 else 'clockwise'} "
-                   f"against {p} required")
-    if f is not None and m is not None and acc is not None:
-        m = np.asarray(m, float)
-        acc = np.asarray(acc, float)
-        n_u = int(np.sum(np.diff(np.sign(m)) != 0))
-        phf = ((acc + 180.0) % 360.0) - 180.0
-        cut = np.where((np.diff(np.sign(phf)) != 0)
-                       & (np.abs(np.diff(phf)) < 180.0))[0]
-        cuts = int(len(cut))
-        before = (int(np.sum(np.asarray(f)[cut] < fu))
-                  if fu is not None else None)
-        parity = (None if before is None
-                  else "even" if before % 2 == 0 else "odd")
-        applies = (p == 0 and origin == 0 and n_u == 1)
-        out.update({"unity_crossings": n_u, "axis_cuts": cuts,
-                    "cuts_before_fu": before, "parity": parity,
-                    "gm_defined": cuts <= 1, "bode_applies": applies})
-        if applies and before is not None:
-            why.append(f"the phase crosses the critical line {before} "
-                       f"time{'s' if before != 1 else ''} below f_u "
-                       f"({parity}), so the phase margin "
-                       f"{'holds' if before % 2 == 0 else 'misleads'}")
-        elif n_u != 1 and not (p or origin):
-            why.append(f"|T| crosses unity {n_u} times, so the phase "
-                       f"margin is the worst of {n_u} readings")
-        if cuts > 1:
-            why.append(f"the Nyquist curve cuts the critical axis {cuts} "
-                       f"times, so the gain margin is undefined and the "
-                       f"ledger's GM is the worst of them")
-    out["reason"] = "; ".join(why)
     return out
 
 

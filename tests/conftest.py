@@ -27,6 +27,15 @@ os.environ["CIRCUITINSIGHT_CACHE_DIR"] = str(_SCRATCH / "cal")
 # LAPACK call kills the process
 os.environ.setdefault("MKL_THREADING_LAYER", "SEQUENTIAL")
 
+# Qt's offscreen platform on Windows finds no fonts unless told where they
+# are, and then draws every glyph as a box: an ink measurement near a label
+# reads the boxes (the junction-dot floor test read 10 px of ink where a
+# bare dot has half of one)
+if sys.platform == "win32":
+    os.environ.setdefault(
+        "QT_QPA_FONTDIR",
+        os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts"))
+
 # under xdist the cores are already spoken for: 16 workers each starting the
 # default 14-process solver pool, with BLAS threads inside, would run slower
 # than serial. Two pool processes keep the pool path exercised on the workers

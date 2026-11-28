@@ -129,10 +129,10 @@ def test_a_cap_miss_names_the_cap_as_a_remedy():
               make_criterion(strategy="stability", strategy_opts={"cap": 2}),
               make_criterion(strategy="rejection", strategy_opts={"cap": 2})):
         head = c.headline(red, 2.5, 1e3, 1e8)
-        assert "NOT MET at the order cap" in head
-        assert "raise the cap" in head
+        assert "NOT MET at the reactance limit" in head
+        assert "raise the limit" in head
         det = c.details(red, 2.5, 1e3, 1e8)
-        assert any("order cap (2)" in d for d in det)
+        assert any("reactance limit (2)" in d for d in det)
     # within the cap nothing is said about it
     red.met = True
     assert "cap" not in make_criterion(strategy="plain").headline(

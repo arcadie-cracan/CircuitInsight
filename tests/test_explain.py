@@ -47,6 +47,56 @@ def test_shares_match_the_hand_calculation():
     assert _by(stories, "num", 0)["gm_M1"] == pytest.approx(1.0, abs=1e-9)
 
 
+def test_a_part_the_output_does_not_see_cancels_out():
+    """A node driven from the input but never read back: its admittance
+    gX + s*CX divides both determinants, the solve cancels it, and so
+    does the explanation. The stories are those of the common-source
+    stage alone, every coefficient exact, and gX and CX carry nothing."""
+    prims = _cs_prims() + [
+        Primitive("M2", "gm", "vccs", ("x", "0", "in", "0"), 1e-4),
+        Primitive("RX", "", "g", ("x", "0"), 2e-5),
+        Primitive("CX", "", "c", ("x", "0"), 3e-13),
+    ]
+    stories = explain_coefficients(build_mna(prims, ("0",), "V1"), "out")
+    assert {(st.part, st.k) for st in stories} == {
+        ("num", 0), ("den", 0), ("den", 1)}
+    den0 = _by(stories, "den", 0)
+    assert den0["RA"] == pytest.approx(0.75, abs=1e-12)
+    assert den0["RB"] == pytest.approx(0.25, abs=1e-12)
+    assert _by(stories, "den", 1)["CL"] == pytest.approx(1.0, abs=1e-12)
+    assert _by(stories, "num", 0)["gm_M1"] == pytest.approx(1.0, abs=1e-12)
+    for st in stories:
+        assert not {"RX", "CX", "gm_M2"} & set(dict(st.contributors))
+
+
+def test_per_numeral_divides_out_the_part_the_output_does_not_see():
+    """The exact per-numeral pass on the same hidden node, CL kept: its
+    numerals are those of the solved expression, the common-source
+    stage's, and the hidden node's elements carry nothing."""
+    from circuitinsight.analysis.explain import (
+        explain_per_numeral_cancelled, transfer_spec)
+    from circuitinsight.engine.mna import solve_tf
+
+    prims = _cs_prims() + [
+        Primitive("M2", "gm", "vccs", ("x", "0", "in", "0"), 1e-4),
+        Primitive("RX", "", "g", ("x", "0"), 2e-5),
+        Primitive("CX", "", "c", ("x", "0"), 3e-13),
+    ]
+    system = build_mna(prims, ("0",), "V1")
+    expr = solve_tf(system, "out", ["CL"]).expr
+    num, den = transfer_spec(system, "out")
+    stories = explain_per_numeral_cancelled(system, num, den, ["CL"], expr,
+                                            min_share=0.0)
+    got = {(st.part, st.mono, st.k): dict(st.contributors)
+           for st in stories}
+    assert set(got) == {("num", "1", 0), ("den", "1", 0), ("den", "CL", 1)}
+    assert got[("den", "1", 0)]["RA"] == pytest.approx(0.75, abs=1e-12)
+    assert got[("den", "1", 0)]["RB"] == pytest.approx(0.25, abs=1e-12)
+    assert got[("num", "1", 0)]["gm_M1"] == pytest.approx(1.0, abs=1e-12)
+    for sh in got.values():
+        assert not {"RX", "CX", "gm_M2"} & {p for p, v in sh.items() if v}
+
+
 def test_a_resistor_share_flips_sign_only():
     """RA stamped as 1/R: the fraction of the coefficient flowing through
     it is unchanged, but the log-sensitivity to R is negative."""
@@ -164,7 +214,10 @@ def test_session_surface_is_cached_and_excludes_the_keep():
     keep2 = ["gds_I0.MN1"]
     d2 = c.explain_per_numeral("VIND", "vout", keep=keep2,
                                progress=lambda a, b: seen.append((a, b)))
-    assert seen and seen[-1][1] == seen[0][1]        # (done, total) shape
+    # (done, total) pairs: the solve that gives the displayed expression
+    # reports first, then the grid, and the last report is complete
+    assert seen and all(0 <= a <= b for a, b in seen)
+    assert seen[-1][0] == seen[-1][1]
     assert c.cached_per_numeral("VIND", "vout", keep=keep2) is d2
 
 
@@ -231,3 +284,256 @@ def test_fast_pass_matches_exact_on_the_ota():
 
     # the session caches fast and exact separately; hovers prefer exact
     assert c.cached_per_numeral("VIND", "vout", keep=keep) is exact
+
+
+# ------------------------------------------------------- the loop gain
+def _miller_probe_system():
+    """The Miller stb bench's probe system with its device capacitances
+    at zero, small enough for exact sympy determinants."""
+    import dataclasses
+    import warnings
+
+    from circuitinsight.adapters.spectre import SpectreRun
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        run = SpectreRun(FIX / "miller" / "tb_ota2s_stb.cin.json",
+                         FIX / "miller" / "psf_stb")
+        system = run.analyzer().system("IPRB0")
+    vals = {n: (0.0 if n.startswith(("cgs", "cgd", "cdb", "csb", "cgb"))
+                else v) for n, v in system.values.items()}
+    return dataclasses.replace(system, values=vals)
+
+
+def _tian_coeffs(system, vals, spec):
+    """Coefficients in s of an integer combination of replaced-column
+    determinants, exact, at the values `vals`."""
+    import sympy as sp
+
+    from circuitinsight.engine.mna import S
+
+    subs = {system.symbols[n]: sp.Rational(repr(v))
+            for n, v in vals.items() if n in system.symbols}
+    A = system.A.xreplace(subs)
+    tot = 0
+    for c, reps in spec:
+        M = A.copy()
+        for col, row in reps:
+            M[:, col] = sp.zeros(M.rows, 1)
+            M[row, col] = 1
+        tot += c * M.det(method="berkowitz")
+    return sp.Poly(sp.expand(tot), S).all_coeffs()[::-1]
+
+
+def test_loop_gain_shares_are_the_exact_log_derivatives():
+    """T = -N/(D - N) is linear in four determinants of the probe
+    system, one of them singular at this operating point. The stories'
+    values are the exact coefficients of -N and D - N, and each share is
+    p * d c_k/d p / c_k, here against central differences of the exact
+    determinants."""
+    import sympy as sp
+
+    from circuitinsight.analysis.explain import explain_loop_coefficients
+    from circuitinsight.analysis.loopgain import tian_linear
+
+    system = _miller_probe_system()
+    vals = system.values
+    stories = explain_loop_coefficients(system, "IPRB0", min_share=0.0,
+                                        top=1000)
+    num, den = tian_linear(system, "IPRB0")
+    exact = {"num": _tian_coeffs(system, vals, num),
+             "den": _tian_coeffs(system, vals, den)}
+    cmax = max(abs(float(c)) for cs in exact.values() for c in cs)
+    assert {(st.part, st.k) for st in stories} == {
+        (part, k) for part, cs in exact.items()
+        for k, c in enumerate(cs) if c != 0}
+    for st in stories:
+        assert st.value == pytest.approx(
+            float(exact[st.part][st.k]) / cmax, rel=1e-12)
+    h = sp.Rational(1, 10**6)
+    for p in ("gm_I0_MN0", "I0_Cc"):
+        up = dict(vals, **{p: vals[p] * (1 + float(h))})
+        dn = dict(vals, **{p: vals[p] * (1 - float(h))})
+        cu = {"num": _tian_coeffs(system, up, num),
+              "den": _tian_coeffs(system, up, den)}
+        cd = {"num": _tian_coeffs(system, dn, num),
+              "den": _tian_coeffs(system, dn, den)}
+        for st in stories:
+            c0 = exact[st.part][st.k]
+            fd = float((cu[st.part][st.k] - cd[st.part][st.k])
+                       / (2 * h * c0))
+            got = dict(st.contributors).get(p, 0.0)
+            assert got == pytest.approx(fd, abs=1e-8), (p, st.part, st.k)
+
+
+def test_session_explains_the_loop_gain_on_the_model_it_solved():
+    """A loop-gain result names its output T@probe; the session explains
+    that loop gain, and for a lowest-order result reads the model with
+    the pruned reactances at zero, whose coefficients are the ones the
+    result was solved from."""
+    import warnings
+
+    from circuitinsight.session import SessionController
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(FIX / "miller" / "tb_ota2s_stb.cin.json",
+                                   FIX / "miller" / "psf_stb")
+        r = c.loop_gain("IPRB0", keep=["gm_I0_MP2", "I0.Cc"],
+                        form="lowest", strategy="plain",
+                        strategy_opts={"gain_db": 1.0, "phase_deg": 10.0},
+                        band_fmin=1.0, band_fmax=1e6)
+    assert r.out == "T@IPRB0" and r.zeroed
+    keep = r.keep
+    assert c.cached_numerals(r.inp, r.out, keep=keep,
+                             zeroed=r.zeroed) is None
+    pruned = c.explain_numerals(r.inp, r.out, keep=keep, zeroed=r.zeroed)
+    assert c.cached_numerals(r.inp, r.out, keep=keep,
+                             zeroed=r.zeroed) is pruned
+    full = c.explain_numerals(r.inp, r.out, keep=keep)
+    assert pruned and full and pruned is not full
+
+    def order(stories):
+        return max(st.k for st in stories if st.part == "den")
+
+    assert order(pruned) < order(full)
+    kept = {"gm_I0_MP2", "I0_Cc"}
+    for st in pruned:
+        assert not kept & set(dict(st.contributors))
+        assert not set(r.zeroed) & set(dict(st.contributors))
+
+
+def _hybrid_numerals(system, vals, spec, kept):
+    """{(mono, k): value} of an integer combination of replaced-column
+    determinants, the kept symbols symbolic, exact."""
+    import sympy as sp
+
+    from circuitinsight.analysis.explain import mono_key
+    from circuitinsight.engine.mna import S
+
+    subs = {system.symbols[n]: sp.Rational(repr(v))
+            for n, v in vals.items()
+            if n in system.symbols and n not in kept}
+    ks = [system.symbols[n] for n in kept]
+    A = system.A.xreplace(subs)
+    tot = 0
+    for c, reps in spec:
+        M = A.copy()
+        for col, row in reps:
+            M[:, col] = sp.zeros(M.rows, 1)
+            M[row, col] = 1
+        tot += c * M.det(method="berkowitz")
+    p = sp.Poly(sp.expand(tot), *ks, S)
+    return {(mono_key({kept[i]: e[i] for i in range(len(kept))}), e[-1]): c
+            for e, c in p.terms()}
+
+
+def test_loop_gain_per_numeral_is_exact_and_the_fast_pass_agrees():
+    """Every numeral of the hybrid loop gain, the coefficient of s^k
+    times a monomial of the kept letters in the numerator or the
+    denominator of T, with its exact value; the float64 pass reproduces
+    the exact pass's shares and confirms every slot."""
+    import sympy as sp
+
+    from circuitinsight.analysis.explain import (
+        explain_loop_per_numeral, explain_loop_per_numeral_fast)
+    from circuitinsight.analysis.loopgain import loop_gain, tian_linear
+    from circuitinsight.engine.mna import hybrid_split
+
+    system = _miller_probe_system()
+    keep = ["I0.Cc", "gm_I0_MP2"]
+    _, kept = hybrid_split(system, keep)
+    exact = explain_loop_per_numeral(system, "IPRB0", keep, min_share=0.0,
+                                     top=1000)
+    num, den = tian_linear(system, "IPRB0")
+    truth = {"num": _hybrid_numerals(system, system.values, num, kept),
+             "den": _hybrid_numerals(system, system.values, den, kept)}
+    scale = max(abs(float(c)) for d in truth.values() for c in d.values())
+    got = {(st.part, st.mono, st.k): st for st in exact}
+    assert set(got) == {(p, m, k) for p, d in truth.items() for (m, k) in d}
+    h = sp.Rational(1, 10**6)
+    p = "gm_I0_MN0"
+    v = system.values[p]
+    up = dict(system.values, **{p: v * (1 + float(h))})
+    dn = dict(system.values, **{p: v * (1 - float(h))})
+    nu = {part: _hybrid_numerals(system, up, spec, kept)
+          for part, spec in (("num", num), ("den", den))}
+    nd = {part: _hybrid_numerals(system, dn, spec, kept)
+          for part, spec in (("num", num), ("den", den))}
+    for (part, m, k), st in got.items():
+        c0 = truth[part][(m, k)]
+        assert st.value == pytest.approx(float(c0) / scale, rel=1e-12)
+        fd = float((nu[part][(m, k)] - nd[part][(m, k)]) / (2 * h * c0))
+        assert dict(st.contributors).get(p, 0.0) == pytest.approx(
+            fd, abs=1e-8)
+    expr = loop_gain(system, "IPRB0", keep).expr
+    fast = explain_loop_per_numeral_fast(system, "IPRB0", keep, expr,
+                                         min_share=0.0, top=1000)
+    assert {(st.part, st.mono, st.k) for st in fast} == set(got)
+    for st in fast:
+        assert not st.approx
+        es = dict(got[(st.part, st.mono, st.k)].contributors)
+        for name, share in st.contributors:
+            if abs(share) > 0.02:
+                assert share == pytest.approx(es[name], abs=1e-4)
+
+
+def test_session_resolves_the_numerals_of_a_lowest_order_loop_gain():
+    """The deep pass on a lowest-order loop gain reads the pruned model,
+    is cached under its zeroed set, and names no kept or pruned element
+    as a contributor."""
+    import warnings
+
+    from circuitinsight.session import SessionController
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(FIX / "miller" / "tb_ota2s_stb.cin.json",
+                                   FIX / "miller" / "psf_stb")
+        r = c.loop_gain("IPRB0", keep=["gm_I0_MP2", "I0.Cc"],
+                        form="lowest", strategy="plain",
+                        strategy_opts={"gain_db": 1.0, "phase_deg": 10.0},
+                        band_fmin=1.0, band_fmax=1e6)
+        assert c.cached_per_numeral(r.inp, r.out, keep=r.keep,
+                                    zeroed=r.zeroed) is None
+        deep = c.explain_per_numeral(r.inp, r.out, keep=r.keep,
+                                     zeroed=r.zeroed, fast=True)
+    assert deep and not any(st.approx for st in deep)
+    assert c.cached_per_numeral(r.inp, r.out, keep=r.keep,
+                                zeroed=r.zeroed) is deep
+    assert any("I0_Cc" in st.mono for st in deep)
+    for st in deep:
+        names = set(dict(st.contributors))
+        assert not names & ({"gm_I0_MP2", "I0_Cc"} | set(r.zeroed))
+
+
+def test_a_lowest_order_transfer_is_explained_on_its_pruned_model():
+    """reduce_solve zeroes the reactances it drops before it solves; the
+    result records them, and both explanations read that model: no
+    coefficient beyond the displayed order, no pruned element as a
+    contributor."""
+    import warnings
+
+    import sympy as sp
+
+    from circuitinsight.engine.mna import S
+    from circuitinsight.session import SessionController
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(FIX / "miller" / "tb_ota2s_stb.cin.json",
+                                   FIX / "miller" / "psf_stb")
+        r = c.reduce_solve("VIND", "vout", ["I0.Cc", "gm_I0_MP2"],
+                           strategy="plain",
+                           strategy_opts={"gain_db": 1.0, "phase_deg": 10.0},
+                           fmin=1.0, fmax=1e6)
+        assert r.reduced_order and r.zeroed
+        st = c.explain_numerals(r.inp, r.out, keep=r.keep, zeroed=r.zeroed)
+        deep = c.explain_per_numeral(r.inp, r.out, keep=r.keep,
+                                     zeroed=r.zeroed, fast=True)
+    n, d = sp.fraction(sp.together(r.tf.expr))
+    assert max(s.k for s in st if s.part == "den") == sp.degree(d, S)
+    assert max(s.k for s in st if s.part == "num") == sp.degree(n, S)
+    assert deep and not any(s.approx for s in deep)
+    for s in list(st) + list(deep):
+        assert not set(r.zeroed) & set(dict(s.contributors))

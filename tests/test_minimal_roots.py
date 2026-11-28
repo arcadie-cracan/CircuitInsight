@@ -149,7 +149,9 @@ def test_loop_gain_routes_agree_and_are_ghost_free(keep_n):
             assert abs(z - p) / max(abs(p), 1.0) > 1e-6, "ghost pair"
     # the numeric route pins the truth; the hybrid must match it
     r0 = s.loop_gain(probe, keep=[])
-    ref = sorted(np.asarray(r0.poles_hz), key=abs)
-    got = sorted(poles, key=abs)
-    for a, b in zip(ref, got):
-        assert abs(a - b) / max(abs(a), 1.0) < 1e-8
+    ref = np.asarray(r0.poles_hz)
+    assert len(ref) == len(poles)
+    # nearest match: sorting by magnitude leaves a conjugate pair in
+    # either order
+    for a in ref:
+        assert np.min(np.abs(poles - a)) / max(abs(a), 1.0) < 1e-8

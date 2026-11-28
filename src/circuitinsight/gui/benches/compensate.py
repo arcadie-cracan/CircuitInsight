@@ -9,6 +9,19 @@ from PySide6.QtWidgets import (
 from .. import theme
 from .. import view
 
+#: the goal combo: (label shown, the search's goal name)
+GOALS = (("flat closed loop", "mfm"), ("phase margin", "pm"),
+         ("sensitivity", "spec"))
+
+
+
+def _pm_cell(pm, floor) -> str:
+    """A suggestion's phase margin with its reserve over the PM floor, so
+    a 70.2° row for a 70° floor reads as thin."""
+    if not pm:
+        return "—"
+    return f"{pm:.1f}° ({pm - floor:+.1f})"
+
 class CompensateBenchMixin:
     def _comp_controls_col(self):
         """The bench's controls as a LEFT-COLUMN panel: it takes the
@@ -33,14 +46,18 @@ class CompensateBenchMixin:
         self.probe_combo.currentTextChanged.connect(self._comp_sync_probe)
         form.addRow("loop:", self.comp_probe_combo)
         self.goal_combo = QComboBox()
-        self.goal_combo.addItems(["mfm", "pm", "spec"])
+        # plain labels, the search's own goal names as item data
+        for text, code in GOALS:
+            self.goal_combo.addItem(text, code)
         self.goal_combo.setToolTip(
-            "mfm: hold the measured closed-loop magnitude FLAT (peaking\n"
-            "     ≤ 1 dB; Butterworth peaks 0 dB)\n"
-            "pm: meet a phase-margin floor\n"
-            "spec: hold the peak sensitivity Ms = max|1/(1-T)| (Middlebrook's\n"
-            "      discrepancy target; Ms 1.3 ~ PM 50°, 1.2 ~ PM 60°)")
-        self.goal_combo.currentTextChanged.connect(self._on_goal_changed)
+            "flat closed loop: hold the measured closed-loop magnitude\n"
+            "     flat (peaking ≤ 1 dB; Butterworth peaks 0 dB)\n"
+            "phase margin: meet a phase-margin floor\n"
+            "sensitivity: hold the peak sensitivity Ms = max|1/(1-T)|\n"
+            "     (Middlebrook's discrepancy target; Ms 1.3 ~ PM 50°,\n"
+            "     1.2 ~ PM 60°)")
+        self.goal_combo.currentIndexChanged.connect(
+            lambda _i: self._on_goal_changed(self.goal()))
         form.addRow("goal:", self.goal_combo)
         self.flat_lbl = QLabel("peaking ≤:")
         self.flat_spin = self._spin(1.0, 0.1, 3.0, 0.1, " dB")
@@ -51,8 +68,12 @@ class CompensateBenchMixin:
             "0 dB; 1 dB admits the mild ringing a series-R zero trades\n"
             "for capacitance.")
         form.addRow(self.flat_lbl, self.flat_spin)
-        self.pm_lbl = QLabel("PM target:")
+        self.pm_lbl = QLabel("PM at least:")
         self.comp_pm_spin = self._spin(60.0, 30.0, 85.0, 1.0, " °")
+        self.comp_pm_spin.setToolTip(
+            "The phase margin a suggestion must reach. With the goal\n"
+            "\"phase margin\" the search sizes branches for it; with the\n"
+            "other goals it is a floor the table's green rows also meet.")
         form.addRow(self.pm_lbl, self.comp_pm_spin)
         self.ms_lbl = QLabel("Ms target:")
         self.ms_spin = self._spin(1.3, 1.0, 3.0, 0.05, "")
@@ -73,7 +94,7 @@ class CompensateBenchMixin:
             "the re-compensate workflow. Removing a C or series-RC branch is\n"
             "operating-point invariant, so the reconstruction stays exact and\n"
             "one DC solve still spans the whole design space.")
-        form.addRow("strip:", self.exclude_edit)
+        form.addRow("remove existing:", self.exclude_edit)
         self.mirror_chk = QCheckBox("mirrored")
         self.mirror_chk.setToolTip(
             "Fully-differential: install each branch as a matched symmetric\n"
@@ -92,8 +113,34 @@ class CompensateBenchMixin:
         self.suggest_btn = QPushButton("Suggest compensation")
         self.suggest_btn.clicked.connect(self.suggest_comp)
         form.addRow(self.suggest_btn)
-        self._on_goal_changed(self.goal_combo.currentText())
+        self.comp_apply_btn = QPushButton("Apply to the circuit")
+        self.comp_apply_btn.setToolTip(
+            "Make the selected suggestion part of the working circuit,\n"
+            "with the removed parts taken out, and solve the loop gain\n"
+            "on it to confirm the previewed margin. Every later analysis\n"
+            "sees the compensated circuit until Revert.")
+        self.comp_apply_btn.setEnabled(False)
+        self.comp_apply_btn.clicked.connect(self.apply_comp)
+        form.addRow(self.comp_apply_btn)
+        self.comp_revert_btn = QPushButton("Revert compensation")
+        self.comp_revert_btn.setToolTip(
+            "Back to the circuit before Apply.")
+        self.comp_revert_btn.setEnabled(False)
+        self.comp_revert_btn.clicked.connect(self.revert_comp)
+        form.addRow(self.comp_revert_btn)
+        self._on_goal_changed(self.goal())
         return box
+
+    def goal(self) -> str:
+        """The search's goal name: "mfm", "pm" or "spec"."""
+        return self.goal_combo.currentData() or "mfm"
+
+    def set_goal(self, code: str) -> None:
+        """Select a goal by its search name; for tests and scripting."""
+        i = self.goal_combo.findData(code)
+        if i < 0:
+            raise ValueError(f"unknown compensation goal {code!r}")
+        self.goal_combo.setCurrentIndex(i)
 
     def _comp_sync_probe(self, text: str):
         """Toolbar probe -> panel mirror (population and cross-bench
@@ -151,16 +198,16 @@ class CompensateBenchMixin:
         self._comp_upd = None
         self._comp_robust = None
         self._comp_goal_kw = {}
+        self._comp_preview_pm = None
         self._comp_tab = page
         return page
 
     def _on_goal_changed(self, goal):
-        """Each goal shows ITS target: flatness (mfm), PM floor (pm),
-        peak sensitivity (spec)."""
+        """Each goal shows its own target beside the PM floor, which has
+        its own row whatever the goal: flatness (mfm), peak sensitivity
+        (spec)."""
         for w in (self.flat_lbl, self.flat_spin):
             w.setVisible(goal == "mfm")
-        for w in (self.pm_lbl, self.comp_pm_spin):
-            w.setVisible(goal == "pm")
         for w in (self.ms_lbl, self.ms_spin):
             w.setVisible(goal == "spec")
 
@@ -174,7 +221,7 @@ class CompensateBenchMixin:
     def _comp_kw(self):
         """Goal-specific keywords, so an unused target never reaches the
         session cache key."""
-        goal = self.goal_combo.currentText()
+        goal = self.goal()
         kw = {"goal": goal}
         if goal == "mfm":
             kw["flat_tol_db"] = self.flat_spin.value()
@@ -300,7 +347,8 @@ class CompensateBenchMixin:
                          "—", "—", "—")
                 for j, text in enumerate(cells):
                     tbl.setItem(i, j, QTableWidgetItem(text))
-                self._comp_tint_row(i, res.achieved)
+                self._comp_tint_row(i, res.achieved
+                                    and self._comp_pm_floor_ok(res.pm_deg))
             self._comp_steps.setText("  ·  ".join(res.steps))
             ms = (f", Ms {res.spec_dev:.2f}" if res.spec_dev is not None
                   else "")
@@ -315,13 +363,21 @@ class CompensateBenchMixin:
             self.statusBar().showMessage(
                 f"{len(rows)}-branch network at {self._comp_probe} "
                 f"({verdict})")
+            self._comp_reset_selection()
             return
 
         self._comp_multi = None
         self._comp_suggestions = list(res)
         self._comp_steps.setText("")
+        # a new search: no row is previewed until one is selected, and
+        # the hint must not keep the previous search's preview PM
+        self._comp_reset_selection()
+        self._comp_hint.setText(
+            "Select a row to preview its loop gain instantly (rank-one "
+            "update, no re-solve), then Apply to the circuit to confirm.")
         for j in (8, 9):
             tbl.setColumnHidden(j, robust is None)
+        floor = self.comp_pm_spin.value()
         tbl.setRowCount(len(self._comp_suggestions))
         for i, sg in enumerate(self._comp_suggestions):
             pair = f"{sg.candidate.node_a} ↔ "                    f"{sg.candidate.node_b or 'gnd'}"
@@ -331,10 +387,13 @@ class CompensateBenchMixin:
             cells = (pair, sg.network, view.eng(sg.C, "F"),
                      view.eng(sg.R, "Ω"),
                      f"{sg.area:.1f}", f"{sg.zeta:.3f}",
-                     f"{sg.pm_deg:.1f}°" if sg.pm_deg else "—", peak)
+                     _pm_cell(sg.pm_deg, floor), peak)
             for j, text in enumerate(cells):
                 tbl.setItem(i, j, QTableWidgetItem(text))
-            ok = sg.achieved
+            tbl.item(i, 6).setToolTip(
+                f"phase margin, and in brackets its reserve over the "
+                f"{floor:g}° floor")
+            ok = sg.achieved and self._comp_pm_floor_ok(sg.pm_deg)
             if robust is not None:
                 rb = robust[i]
                 wpm = rb["worst_pm_deg"]
@@ -351,6 +410,25 @@ class CompensateBenchMixin:
                 tbl.setItem(i, 9, it)
                 ok = ok and self._comp_worst_ok(rb)
             self._comp_tint_row(i, ok)
+        # the peak column is measured only by the flatness and Ms goals
+        tbl.setColumnHidden(7, all(sg.flat_db is None and sg.spec_dev is None
+                                   for sg in self._comp_suggestions))
+        tbl.resizeColumnsToContents()
+        notes = []
+        best = self._comp_suggestions[0] if self._comp_suggestions else None
+        if (best is not None and best.pm_deg is not None
+                and 0 <= best.pm_deg - floor < 1.0):
+            notes.append(
+                f"The top row clears the {floor:g}° floor by only "
+                f"{best.pm_deg - floor:.1f}°: the search sizes a branch to "
+                f"just meet the floor, so raise the floor to keep a reserve.")
+        if robust is None:
+            notes.append(
+                "Worst-case columns appear when the session has an "
+                "operating-point set.")
+        if notes:
+            self._comp_hint.setText(self._comp_hint.text() + " "
+                                    + " ".join(notes))
         self.tabs.setCurrentWidget(self._comp_tab)
         self._update_crumb()          # the Suggest step just completed
         extra = (f" (worst case over {len(robust[0]['labels'])} operating "
@@ -358,6 +436,112 @@ class CompensateBenchMixin:
         self.statusBar().showMessage(
             f"{len(self._comp_suggestions)} suggestions at "
             f"{self._comp_probe}; select one to preview{extra}")
+
+    def _comp_pm_floor_ok(self, pm) -> bool:
+        """The PM floor, held by every green row whatever the goal."""
+        return pm is not None and pm >= self.comp_pm_spin.value() - 1e-9
+
+    def _comp_reset_selection(self):
+        """No row selected, nothing to apply: a fresh table."""
+        self.comp_tbl.blockSignals(True)
+        self.comp_tbl.clearSelection()
+        self.comp_tbl.blockSignals(False)
+        self.comp_apply_btn.setEnabled(False)
+
+    def _comp_branches(self, row) -> list[dict]:
+        """The selected row as branches for apply_compensation: node_a,
+        node_b (None for ground), C and R, the whole network for a
+        multi-branch suggestion and the mirror twin for a mirrored one."""
+        out = []
+        if self._comp_multi is not None:
+            for b in self._comp_multi.branches:
+                for na, nb in b.physical():
+                    out.append(dict(node_a=na, node_b=nb, C=b.C, R=b.R))
+            return out
+        sg = self._comp_suggestions[row]
+        for na, nb, _y in self._preview_branches(row):
+            out.append(dict(node_a=na, node_b=nb, C=sg.C, R=sg.R))
+        return out
+
+    def apply_comp(self):
+        """Apply the selected suggestion to the working circuit and solve
+        the loop gain on it, as a job."""
+        rows = {i.row() for i in self.comp_tbl.selectedIndexes()}
+        if self.controller is None or not rows:
+            return
+        row = min(rows)
+        branches = self._comp_branches(row)
+        probe, removed = self._comp_probe, self._comp_exclude
+        preview = self._comp_preview_pm
+
+        def fn(_cb):
+            return {"result": self.controller.apply_compensation(
+                        probe, branches, removed=removed),
+                    "preview_pm": preview}
+
+        self._launch(fn, f"applying the compensation at {probe}…",
+                     est_s=None, on_done=self._on_comp_applied)
+
+    def apply_comp_sync(self, row: int = 0):
+        """Blocking Apply of `row`, for tests and scripting."""
+        self.comp_tbl.selectRow(row)
+        out = {"result": self.controller.apply_compensation(
+                   self._comp_probe, self._comp_branches(row),
+                   removed=self._comp_exclude),
+               "preview_pm": self._comp_preview_pm}
+        self._on_comp_applied(out)
+        return out["result"]
+
+    def _on_comp_applied(self, out):
+        self._tick.stop()
+        self._t0 = None
+        self.progress.hide()
+        self.cancel_btn.hide()
+        self._job_finished(self.comp_apply_btn)
+        r = out["result"]
+        self._show(r)
+        self.comp_revert_btn.setEnabled(True)
+        pm = (f"PM {r.pm_deg:.1f}° at {view.eng(r.pm_freq_hz, 'Hz')}"
+              if r.pm_deg is not None else "no unity crossing")
+        prev = out.get("preview_pm")
+        same = (f" (the preview said {prev:.1f}°)" if prev is not None
+                else "")
+        summ = self.controller.compensation_summary() or {}
+        gone = summ.get("removed") or []
+        # an empty "remove existing" adds the branch BESIDE the circuit's
+        # own compensation, and nothing said so: a lecturer could not
+        # tell whether I0.Cc was replaced (usability rerun)
+        msg = (f"compensation applied: {pm} on the compensated circuit"
+               f"{same}" + (f"; removed {', '.join(gone)}" if gone else
+                            "; added beside the existing compensation, "
+                            "none removed (name instances under "
+                            "'remove existing' to replace them)"))
+        self._comp_hint.setText(msg + ". Revert compensation undoes it.")
+        self.statusBar().showMessage(msg)
+        if getattr(self, "_sch_hints", None):
+            try:
+                self._schematic_render()
+            except Exception:                     # noqa: BLE001
+                pass                              # decoration only
+
+    def revert_comp(self):
+        """Back to the circuit before Apply, with its loop gain shown."""
+        if self.controller is None:
+            return
+        probe = (self.controller.compensation_summary() or {}).get(
+            "probe") or self._comp_probe
+        self.controller.revert_compensation()
+        self.comp_revert_btn.setEnabled(False)
+        self._comp_clear_proposed()
+        self._comp_upd = None
+        if probe:
+            r = self.controller.loop_gain(probe)
+            self._show(r)
+            pm = (f"PM {r.pm_deg:.1f}°" if r.pm_deg is not None
+                  else "no unity crossing")
+            self.statusBar().showMessage(
+                f"compensation reverted: {pm} on the circuit as before")
+        self._comp_hint.setText("Compensation reverted.")
 
     def _comp_worst_ok(self, rb: dict) -> bool:
         """The launch-time goal, held at the WORST operating point: the
@@ -446,6 +630,8 @@ class CompensateBenchMixin:
         self.canvas.draw_idle()
         from ...analysis.sensitivity import loop_margins
         pm, fpm, gm, _ = loop_margins(f, T)
+        self._comp_preview_pm = pm
+        self.comp_apply_btn.setEnabled(True)
         note = (f"preview PM {pm:.1f}° @ {view.eng(fpm, 'Hz')}"
                 if pm is not None else "preview: no crossing")
         if gm is not None:

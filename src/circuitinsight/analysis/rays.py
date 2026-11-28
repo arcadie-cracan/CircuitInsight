@@ -164,7 +164,8 @@ def ray(system, probe, primitives, alias, symbol, s0, *,
     The root is FOLLOWED from the previous point by Newton, never
     re-solved, so a whole ray costs a handful of inverses. Points
     where the root will not track are dropped rather than guessed at."""
-    from .marginledger import _collect_stamps, _tian_context
+    from .marginledger import _tian_context
+    from .stamps import collect_stamps as _collect_stamps
 
     out = []
     base = float(system.values[symbol])

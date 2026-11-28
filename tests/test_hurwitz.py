@@ -233,6 +233,34 @@ def test_past_the_auto_order_the_note_says_why():
         == [f"stability: {note}"]
 
 
+def test_large_conditions_are_not_computed_unasked(ota_loop):
+    """The conditions are priced before they are computed: past
+    HURWITZ_AUTO_COST the loop gain comes back at once with a note
+    saying why, where the usability study's default ten ticks spent
+    twenty minutes in the Hurwitz determinants behind a loop gain that
+    solved in under a second. A small set still gets them."""
+    import time
+    import warnings
+
+    from circuitinsight.analysis.hurwitz import hurwitz_cost
+    from circuitinsight.session import HURWITZ_AUTO_COST
+
+    c, small = ota_loop
+    assert small.hurwitz is not None
+    assert hurwitz_cost(small.tf)[0] <= HURWITZ_AUTO_COST
+    keep = ["gm_I0_MN0", "gm_I0_MP2", "I0.Cc", "CL", "gm_I0_MP1",
+            "kgg_I0_MP1", "kgg_I0_MP2", "kgg_I0_MN0", "kdg_I0_MN0",
+            "kdg_I0_MP2"]
+    t0 = time.time()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        big = c.loop_gain("IPRB0", keep=keep, max_seconds=None)
+    assert time.time() - t0 < 60
+    assert big.hurwitz is None
+    assert "not computed" in big.hurwitz_note
+    assert "terms" in big.hurwitz_note
+
+
 def test_a_condition_far_from_its_boundary_still_shows_both_sides():
     """s^3 + A s^2 + B s + K: D2 is A B - K. Far on either side one sign
     carries the value within the budget, and the pruned condition used to

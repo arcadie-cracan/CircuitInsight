@@ -38,37 +38,16 @@ from __future__ import annotations
 
 import numpy as np
 
-
-def _dY(kind: str, s: complex, val: float) -> complex:
-    """dY/dtheta of one stamp -- the same table the first-order root
-    sensitivities use (marginledger._kfac), restated here so this
-    module stands alone."""
-    if kind in ("c", "cx"):
-        return s
-    if kind in ("g", "vccs"):
-        return 1.0
-    if kind == "r":
-        return -1.0 / (val * val)
-    if kind == "l":
-        return -s
-    return -1.0                                    # vcvs
-
-
-def _d2Y(kind: str, s: complex, val: float) -> complex:
-    """d2Y/dtheta2. Zero wherever the stamp is LINEAR in its parameter
-    (a conductance, a capacitance, an inductance, a controlled
-    source); nonzero only where the parameter is the reciprocal of the
-    admittance, i.e. a resistance."""
-    if kind == "r":
-        return 2.0 / (val ** 3)
-    return 0.0
+# the stamp table the first-order root sensitivities read as well
+from .stamps import stamp_d2Y as _d2Y
+from .stamps import stamp_dY as _dY
 
 
 def logdet_jet(M: np.ndarray, stamps: dict, vals: dict, s: complex):
     """(g, H) of ln det A(s) in LOG-LOG coordinates, keyed by symbol.
 
     `M` is A(s)^-1, `stamps` maps a symbol to its rank-one patterns as
-    circuitinsight.analysis.marginledger._collect_stamps returns them
+    circuitinsight.analysis.stamps.collect_stamps returns them
     ((kind, a, b, inst) tuples; a trailing instance label is ignored),
     and `vals` maps a symbol to its value. Returns
 
@@ -243,38 +222,46 @@ def _root_derivs(fn, Q, ib, ip, stamps, vals, s0):
     Unlike the first-order path in marginledger, this evaluates AT the
     root: Dn is finite and vanishing there, where T itself diverges,
     so the deliberate 1e-6 off-root offset -- and the accuracy it
-    costs -- is not needed."""
+    costs -- is not needed.
+
+    The rows and the algebra of Dn are those of analysis.tianreads,
+    read C on row c; only the second-order bilinear forms live here."""
+    from . import tianreads
+
+    rows = tianreads.ProbeRows(ib, ip)
     A = np.asarray(fn(s0), complex)
     ctx = _Ctx(A, Q, stamps, vals, s0)
     dim = A.shape[0]
-    e_b = np.zeros(dim, complex)
-    e_b[ib] = 1.0
-    e_p = np.zeros(dim, complex)
-    e_p[ip] = 1.0
-    # B = -e_b^T M z_v, D = e_p^T M z_v, A = -e_b^T M z_i, C = e_p^T M z_i
+
+    def unit(i):
+        e = np.zeros(dim, complex)
+        e[i] = 1.0
+        return e
+
+    e_b, e_p, e_c = unit(rows.ib), unit(rows.p), unit(rows.c)
+    # B = -e_b^T M z_v, D = e_p^T M z_v, A = -e_b^T M z_i, C = e_c^T M z_i
     # with z_v = e_b (series-voltage injection) and z_i = e_p
     RB = _Bilinear(ctx, e_b, e_b)
     RD = _Bilinear(ctx, e_p, e_b)
     RA = _Bilinear(ctx, e_b, e_p)
-    RC = _Bilinear(ctx, e_p, e_p)
+    RC = _Bilinear(ctx, e_c, e_p)
     names = ctx.names
 
     def parts(get):
         """(B, D, A, C) of one derivative order, signs applied."""
         return -get(RB), get(RD), -get(RA), get(RC)
 
-    B, D, A_, C = -RB.R, RD.R, -RA.R, RC.R
+    r0 = (-RB.R, RD.R, -RA.R, RC.R)
 
     def dn(b, d, a, c, b1=None, d1=None, a1=None, c1=None,
            b2=None, d2=None, a2=None, c2=None):
-        """Dn or one of its derivatives by the product rule."""
-        if b1 is None:                              # first derivative
-            return 2 * (b * C + B * c - a * D - A_ * d) + a - d
-        # second derivative: b,d,a,c are the MIXED terms, (b1..) and
-        # (b2..) the two first-derivative sets
-        return (2 * (b * C + b1 * c2 + b2 * c1 + B * c
-                     - a * D - a1 * d2 - a2 * d1 - A_ * d)
-                + a - d)
+        """A derivative of Dn from the reads': the first from one set,
+        the second from the MIXED set b, d, a, c and the two first
+        sets (b1..) and (b2..)."""
+        if b1 is None:
+            return tianreads.d_denominator(*r0, b, d, a, c)
+        return tianreads.d2_denominator(*r0, b1, d1, a1, c1,
+                                        b2, d2, a2, c2, b, d, a, c)
 
     F_s = dn(*parts(lambda R: R.R_s))
     F_ss = dn(*parts(lambda R: R.R_ss),
@@ -369,31 +356,20 @@ def loop_denominator(fn, Q, ib, ip, s):
     FOLLOWED by Newton as an element is walked along a ray, without
     re-solving the circuit at every step -- the loop gain's poles are
     what a parameter sweep has to track, and tracking them is what
-    makes the collapse of a shared root observable."""
-    A = np.asarray(fn(s), complex)
-    M = np.linalg.inv(A)
-    dim = A.shape[0]
-    e_b = np.zeros(dim, complex)
-    e_b[ib] = 1.0
-    e_p = np.zeros(dim, complex)
-    e_p[ip] = 1.0
-    Qm = np.asarray(Q, complex)
+    makes the collapse of a shared root observable.
 
-    def read(u, w):
-        Mu = M.T @ u
-        Mw = M @ w
-        return complex(Mu @ w), complex(-(Mu @ (Qm @ Mw)))
+    `ib` and `ip` are the probe's branch row and the row of read C, as
+    marginledger._tian_context returns them; the reads, Dn and its
+    derivative are those of analysis.tianreads."""
+    from . import tianreads
 
-    (Bv, Bs) = read(e_b, e_b)
-    (Dv, Ds) = read(e_p, e_b)
-    (Av, As) = read(e_b, e_p)
-    (Cv, Cs) = read(e_p, e_p)
-    B, D, A_, C = -Bv, Dv, -Av, Cv
-    B_s, D_s, A_s, C_s = -Bs, Ds, -As, Cs
-    Dn = 2.0 * (B * C - A_ * D) + A_ - D + 1.0
-    Dn_s = (2.0 * (B_s * C + B * C_s - A_s * D - A_ * D_s)
-            + A_s - D_s)
-    return Dn, Dn_s
+    rows = tianreads.ProbeRows(ib, ip)
+    M = np.linalg.inv(np.asarray(fn(s), complex))
+    xv, xi = tianreads.columns(M, rows)
+    r = tianreads.reads(xv, xi, rows)
+    dr = tianreads.s_partials(M, np.asarray(Q, complex), xv, xi, rows)
+    return (complex(tianreads.denominator(*r)),
+            complex(tianreads.d_denominator(*r, *dr)))
 
 
 def follow_root(fn, Q, ib, ip, s0, *, tol=1e-10, itmax=40):

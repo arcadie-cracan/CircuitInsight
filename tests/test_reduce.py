@@ -158,7 +158,8 @@ def test_reduced_tf_lowers_the_pole_count():
     s = sp.Symbol("s")
     full_order = sp.Poly(H_full.num_den[1].as_expr(), s).degree()
     red_order = sp.Poly(H_red.num_den[1].as_expr(), s).degree()
-    assert red.selected == ["I0_Cc", "CL"]
+    # both are ticked: the reduction keeps them and adds none of its own
+    assert sorted(red.kept) == ["CL", "I0_Cc"] and red.selected == []
     assert red_order == 2 and full_order > 2         # order actually dropped
     # the two kept caps survive as symbols; parasitics are gone
     syms = {str(x) for x in H_red.expr.free_symbols}

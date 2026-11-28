@@ -43,13 +43,9 @@ from dataclasses import dataclass, field
 import numpy as np
 import sympy as sp
 
-from ..engine.mna import (MnaError, MnaSystem, S, _det, hybrid_split,
+from ..engine.mna import (MnaError, MnaSystem, S, _det, numeric_A,
                           scaled_roots)
-
-
-def _numeric_A(system: MnaSystem) -> sp.Matrix:
-    subs, _ = hybrid_split(system, [])
-    return system.A.xreplace(subs)
+from . import tianreads
 
 
 def _pair_incidence(system: MnaSystem, node_a: str, node_b: str | None):
@@ -87,11 +83,11 @@ def cap_pole_screen(system: MnaSystem, n_poles: int = 4,
 
     dp/dC = -p * (conj(w).b)(b.v) / (conj(w). A'(p) v)   [A = P + s Q]
     """
-    A_v = _numeric_A(system)
+    A_v = numeric_A(system)
     Q = np.array(A_v.diff(S).tolist(), dtype=complex)
     P = np.array(A_v.xreplace({S: sp.Integer(0)}).tolist(), dtype=complex)
 
-    den = sp.Poly(_det(A_v), S)
+    den = system_det(system)
     roots = scaled_roots(den.all_coeffs())      # the full det ladder
     roots = roots[np.argsort(np.abs(roots))]
     roots = roots[np.abs(roots) > 0][:n_poles]
@@ -126,11 +122,14 @@ def cap_pole_screen(system: MnaSystem, n_poles: int = 4,
 
 
 def port_impedance_rational(system: MnaSystem, node_a: str,
-                            node_b: str | None = None):
+                            node_b: str | None = None, D=None):
     """Exact rational Z_port = Nz/D across (node_a, node_b|ground):
     two Cramer numerators over the shared determinant. Returns
-    (Nz, D) as sympy Polys in s."""
-    A_v = _numeric_A(system)
+    (Nz, D) as sympy Polys in s. `D`, when given, is det A as a Poly:
+    it depends only on the system, and the suggester recomputed it for
+    every candidate (15 symbolic determinants of 43 on the Miller
+    bench)."""
+    A_v = numeric_A(system)
     b = _pair_incidence(system, node_a, node_b)
     z = sp.Matrix([[sp.Integer(int(x))] for x in b])
 
@@ -143,8 +142,99 @@ def port_impedance_rational(system: MnaSystem, node_a: str,
     Nz = cramer(ia)
     if node_b is not None:
         Nz = Nz - cramer(system.node_index[node_b])
-    D = _det(A_v)
-    return sp.Poly(sp.expand(Nz), S), sp.Poly(sp.expand(D), S)
+    if D is None:
+        D = system_det(system)
+    return sp.Poly(sp.expand(Nz), S), D
+
+
+def port_polys_exact(system: MnaSystem, pairs):
+    """(D, {pair: {k: coefficient of s^k}}): det A and the port
+    numerators Nz(s) = b' adj(A(s)) b of many branch pairs, exactly, by
+    evaluation and interpolation instead of symbolic determinants.
+
+    The two Cramer determinants per pair and det A were 393 s and 14 s
+    of the folded cascode's phase-margin search, spent in sympy's
+    fraction arithmetic in s. A = P + s Q is n x n and linear in s, so
+    det A has degree at most n and each Nz at most n - 1: n + 1 points
+    fix them all. At each integer point one exact rational LU gives
+    det A and A^-1 B for every pair at once, Nz = det A * b' A^-1 b, and
+    one exact Vandermonde solve returns the coefficients. Exact, so the
+    coefficients are those of the Cramer path and so are the roots;
+    floating point was tried first and lost 2.6 % on the fc's clustered
+    closed-loop poles, a cluster of k near-equal roots moving as the
+    k-th root of the coefficient error. A point where A is singular is
+    skipped for the next integer."""
+    from sympy import QQ
+    from sympy.polys.matrices import DomainMatrix
+    from sympy.polys.matrices.exceptions import DMNonInvertibleMatrixError
+
+    A = numeric_A(system)
+    n = A.rows
+    Pd = DomainMatrix.from_Matrix(A.xreplace({S: sp.Integer(0)})
+                                  ).convert_to(QQ)
+    Qd = DomainMatrix.from_Matrix(A.diff(S)).convert_to(QQ)
+    pairs = list(pairs)
+    B = np.column_stack([_pair_incidence(system, *p) for p in pairs]) \
+        if pairs else np.zeros((n, 0))
+    Bd = DomainMatrix([[QQ(int(x)) for x in row] for row in B.tolist()],
+                      (n, len(pairs)), QQ)
+    pts, rows = [], []
+    k = 0
+    while len(pts) < n + 1:
+        k += 1
+        if k > 4 * n + 8:
+            raise MnaError("too many singular points for the port "
+                           "interpolation")
+        Ak = Pd + Qd * QQ(k)
+        d = Ak.det()
+        if d == 0:
+            continue
+        try:
+            X = Ak.lu_solve(Bd) if pairs else None
+        except DMNonInvertibleMatrixError:
+            continue
+        vals = [d]
+        for j in range(len(pairs)):
+            col = [QQ(int(x)) for x in B[:, j]]
+            vals.append(d * sum((col[i] * X[i, j].element
+                                 for i in range(n) if col[i]), QQ(0)))
+        pts.append(k)
+        rows.append(vals)
+    V = DomainMatrix([[QQ(p) ** e for e in range(n + 1)] for p in pts],
+                     (n + 1, n + 1), QQ)
+    Y = DomainMatrix(rows, (n + 1, len(pairs) + 1), QQ)
+    Cf = V.lu_solve(Y)                     # Cf[e, j]: coeff of s^e
+    to = QQ.to_sympy
+    dco = {e: to(Cf[e, 0].element) for e in range(n + 1)
+           if Cf[e, 0].element != 0}
+    D = sp.Poly.from_dict({(e,): v for e, v in dco.items()}, S) \
+        if dco else sp.Poly(0, S)
+    nums = {}
+    for j, p in enumerate(pairs):
+        nums[p] = {e: to(Cf[e, j + 1].element) for e in range(n + 1)
+                   if Cf[e, j + 1].element != 0}
+    return D, nums
+
+
+def system_det(system: MnaSystem) -> sp.Poly:
+    """det A of the system as a Poly in s, the D every port impedance of
+    it shares: exact, by interpolation (port_polys_exact), the symbolic
+    determinant only if too many points are singular. The candidate
+    screen and the pole participation each took 20 s of the folded
+    cascode's search on the symbolic one."""
+    # memoized on the system: the screen, the participation and the
+    # suggester each ask for it; keyed on the matrix and the values, so
+    # a system whose values change is never served a stale det
+    key = (id(system.A), tuple(sorted(system.values.items())))
+    hit = system.__dict__.get("_det_memo")
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    try:
+        D = port_polys_exact(system, [])[0]
+    except MnaError:
+        D = sp.Poly(sp.expand(_det(numeric_A(system))), S)
+    system.__dict__["_det_memo"] = (key, D)
+    return D
 
 
 def _scaled_roots(poly: sp.Poly) -> np.ndarray:
@@ -253,7 +343,7 @@ def dc_gain_matrix(system: MnaSystem):
     voltage appearing at node i when node j is driven, sources zeroed --
     the detector behind Miller-bridge candidates (strongly inverting pairs
     get Miller multiplication). Returns (nodes, a)."""
-    A_v = _numeric_A(system)
+    A_v = numeric_A(system)
     P = np.array(A_v.xreplace({S: sp.Integer(0)}).tolist(), dtype=float)
     M = np.linalg.inv(P)
     nodes = sorted(system.node_index, key=system.node_index.get)
@@ -284,10 +374,10 @@ def pole_participation(system: MnaSystem, n_poles: int = 4):
     |w_k conj * v_k| per node from the left/right null vectors, normalized.
     Shunt/damping candidates go where the offending pole lives. Returns
     [(pole_hz, [(node, participation), ...] descending)]."""
-    A_v = _numeric_A(system)
+    A_v = numeric_A(system)
     Q = np.array(A_v.diff(S).tolist(), dtype=complex)
     P = np.array(A_v.xreplace({S: sp.Integer(0)}).tolist(), dtype=complex)
-    den = sp.Poly(_det(A_v), S)
+    den = system_det(system)
     # frequency-scaled rooting on the SYMPY coefficients: the max-scaled
     # float64 conversion loses roots outright once the coefficient
     # ladder outgrows float64 (the poles() lesson) -- these are the
@@ -328,27 +418,18 @@ class LoopGainUpdater:
         self.system = system
         self.probe = probe
         self.freqs = np.atleast_1d(np.asarray(freqs, dtype=float))
-        self.ib = system.branch_index[probe]
-        n_nodes = len(system.node_index)
-        self.ip = self.iq = None
-        for i in range(n_nodes):
-            e = system.A[i, self.ib]
-            if e == 1:
-                self.ip = i
-            elif e == -1:
-                self.iq = i
+        self.rows = tianreads.probe_rows(system, probe, grounded_q=True)
+        self.ib, self.ip, self.iq = self.rows.ib, self.rows.p, self.rows.q
 
-        A_v = _numeric_A(system)
+        A_v = numeric_A(system, "loop-gain updater")
         fn = sp.lambdify(S, A_v, "numpy")
-        dim = A_v.rows
-        zv = np.zeros(dim, complex); zv[self.ib] = 1.0
-        zi = np.zeros(dim, complex); zi[self.ip] = 1.0
         self.Minv, self.xv, self.xi = [], [], []
         for f in self.freqs:
             M = np.linalg.inv(np.asarray(fn(2j * np.pi * f), complex))
+            xv, xi = tianreads.columns(M, self.rows)
             self.Minv.append(M)
-            self.xv.append(M @ zv)
-            self.xi.append(M @ zi)
+            self.xv.append(xv)
+            self.xi.append(xi)
 
     def __getstate__(self):
         """Pickle by RECIPE, not by state: the lambdified matrix
@@ -362,32 +443,62 @@ class LoopGainUpdater:
     def __setstate__(self, state):
         self.__init__(state["system"], state["probe"], state["freqs"])
 
-    @staticmethod
-    def _tian(xv, xi, ip, ib):
-        B = -xv[ib]; D = xv[ip]
-        A_ = -xi[ib]; C = xi[ip]    # v_q == v_p under the closed 0-V branch
-        return -(2 * (A_ * D - B * C) - A_ + D) / \
-            (2 * (B * C - A_ * D) + A_ - D + 1)
+    def _tian(self, xv, xi):
+        """T from the two solves, cached or updated, through the shared
+        reads. A branch added across node rows leaves the probe's own
+        row as probe_rows checked it, so the closed 0-V branch that
+        read C on row p relies on still holds."""
+        return tianreads.combine(*tianreads.reads(xv, xi, self.rows))
 
     def baseline(self) -> np.ndarray:
-        return np.array([self._tian(xv, xi, self.ip, self.ib)
+        return np.array([self._tian(xv, xi)
                          for xv, xi in zip(self.xv, self.xi)])
 
     def with_branch(self, node_a: str, node_b: str | None,
                     Y_of_s) -> np.ndarray:
         """T(j 2 pi f) with admittance Y (callable of s) added across the
         pair, via Sherman-Morrison on the cached solutions."""
+        # everything but Y depends on the pair alone: M b, b'M b and the
+        # projections of the two solves, at the read rows only. Cached
+        # per pair, a sizing grid point is O(frequencies); recomputed
+        # per point it was 44 s of the Miller bench's 158 s search
+        bMb, bxv, bxi, Mb, xv0, xi0 = self._pair_terms(node_a, node_b)
+        Y = np.array([complex(Y_of_s(2j * np.pi * f))
+                      for f in self.freqs])
+        den = 1 + Y * bMb
+        xv = xv0 - (Y * bxv / den)[:, None] * Mb
+        xi = xi0 - (Y * bxi / den)[:, None] * Mb
+        # columns 0..3 are the read rows ib, p, ib, c: the reads
+        # (B, D, A, C) = (-xv[ib], xv[p], -xi[ib], xi[c]) over frequency
+        return tianreads.combine(-xv[:, 0], xv[:, 1], -xi[:, 2], xi[:, 3])
+
+    def _pair_terms(self, node_a: str, node_b: str | None):
+        memo = self.__dict__.setdefault("_pair_memo", {})
+        key = (node_a, node_b)
+        hit = memo.get(key)
+        if hit is not None:
+            return hit
         b = _pair_incidence(self.system, node_a, node_b)
-        out = np.empty(len(self.freqs), complex)
-        for k, f in enumerate(self.freqs):
-            Y = complex(Y_of_s(2j * np.pi * f))
-            Minv = self.Minv[k]
-            Mb = Minv @ b
-            den = 1 + Y * (b @ Mb)
-            xv = self.xv[k] - (Y * (b @ self.xv[k]) / den) * Mb
-            xi = self.xi[k] - (Y * (b @ self.xi[k]) / den) * Mb
-            out[k] = self._tian(xv, xi, self.ip, self.ib)
-        return out
+        r = self.rows
+        idx = [r.ib, r.p, r.ib, r.c]
+        F = len(self.freqs)
+        bMb = np.empty(F, complex)
+        bxv = np.empty(F, complex)
+        bxi = np.empty(F, complex)
+        Mb4 = np.empty((F, 4), complex)
+        xv4 = np.empty((F, 4), complex)
+        xi4 = np.empty((F, 4), complex)
+        for k in range(F):
+            Mb = self.Minv[k] @ b
+            bMb[k] = b @ Mb
+            bxv[k] = b @ self.xv[k]
+            bxi[k] = b @ self.xi[k]
+            Mb4[k] = Mb[idx]
+            xv4[k] = self.xv[k][idx]
+            xi4[k] = self.xi[k][idx]
+        hit = (bMb, bxv, bxi, Mb4, xv4, xi4)
+        memo[key] = hit
+        return hit
 
     def with_branches(self, branches) -> np.ndarray:
         """T(j 2 pi f) with SEVERAL admittance branches added at once
@@ -408,7 +519,7 @@ class LoopGainUpdater:
             core = np.diag(1.0 / Yd) + G
             xv = self.xv[i] - W @ np.linalg.solve(core, B.T @ self.xv[i])
             xi = self.xi[i] - W @ np.linalg.solve(core, B.T @ self.xi[i])
-            out[i] = self._tian(xv, xi, self.ip, self.ib)
+            out[i] = self._tian(xv, xi)
         return out
 
 
@@ -416,7 +527,7 @@ def pair_port_rational(system: MnaSystem, pair_a, pair_b):
     """(N11, N12, D): self and cross Cramer numerators of the 2x2 port
     impedance matrix for two branch pairs (N22 = N11 under matched
     symmetry, which is the intended use)."""
-    A_v = _numeric_A(system)
+    A_v = numeric_A(system)
     b1 = _pair_incidence(system, *pair_a)
     b2 = _pair_incidence(system, *pair_b)
     z1 = sp.Matrix([[sp.Integer(int(x))] for x in b1])
@@ -480,7 +591,7 @@ def multi_port_rational(system: MnaSystem, pairs):
     (so Z_ij = M[i][j]/D) for an arbitrary, not-necessarily-symmetric set of
     branch pairs, plus D = det A. Two Cramer numerators per ordered pair.
     Generalizes pair_port_rational() (which assumes a matched 2-pair)."""
-    A_v = _numeric_A(system)
+    A_v = numeric_A(system)
     D = _det(A_v)
     zs = [sp.Matrix([[sp.Integer(int(x))]
                      for x in _pair_incidence(system, *p)]) for p in pairs]
@@ -503,7 +614,7 @@ def pole_scale_of(system: MnaSystem) -> float:
     """Geometric-mean magnitude of the uncompensated finite natural
     frequencies -- ONE symbolic s-determinant. Candidate sweeps reuse it
     across every multi_locus call on the same system."""
-    droots = _scaled_roots(sp.Poly(sp.expand(_det(_numeric_A(system))), S))
+    droots = _scaled_roots(system_det(system))
     mag = np.abs(droots[np.abs(droots) > 0])
     return float(np.exp(np.mean(np.log(mag)))) if mag.size else 1.0
 
@@ -536,7 +647,7 @@ def multi_locus(system: MnaSystem, pairs, pole_scale: float | None = None):
     branches). Verified to ~1e-10 against an explicit internal-node stamp for
     plain, mixed and all-RC sets at k up to 4; k=1 matches locus_family, a
     matched 2-pair matches pair_locus_family."""
-    A = _numeric_A(system)
+    A = numeric_A(system)
     P0 = np.array(A.xreplace({S: sp.Integer(0)}).tolist(), dtype=complex)
     Q0 = np.array(A.diff(S).tolist(), dtype=complex)
     n = P0.shape[0]
@@ -602,19 +713,34 @@ def multi_locus(system: MnaSystem, pairs, pole_scale: float | None = None):
     return roots
 
 
-def locus_family(system: MnaSystem, node_a: str, node_b: str | None):
+def locus_family(system: MnaSystem, node_a: str, node_b: str | None,
+                 D=None, Nz=None):
     """One-time Z_port extraction for a pair; returns roots(C, R) giving the
     natural frequencies (Hz) with a series-RC (R=0 -> plain C) installed --
-    the workhorse for sizing sweeps."""
-    Nz, D = port_impedance_rational(system, node_a, node_b)
-    s = S
-    Dx, Nx = D.as_expr(), Nz.as_expr()
+    the workhorse for sizing sweeps. `D`: det A, shared by every pair of
+    the system (port_impedance_rational). `Nz`: the pair's port numerator
+    as {k: coefficient of s^k} from port_polys_exact, which then
+    replaces the two exact Cramer determinants; it needs `D`."""
+    if Nz is not None and D is not None:
+        nco = dict(Nz)
+    else:
+        Nz_p, D = port_impedance_rational(system, node_a, node_b, D=D)
+        nco = {k: v for (k,), v in Nz_p.as_dict().items()}
+    # D(s)(1 + sRC) + sC N(s), coefficient by coefficient: c_k = d_k +
+    # RC d_(k-1) + C n_(k-1), exact in the rationals as before. Building
+    # the sympy Poly from the expression expanded it at every grid point:
+    # 80 s of the Miller bench's 158 s phase-margin search
+    dco = {k: v for (k,), v in D.as_dict().items()}
+    deg = max(max(dco, default=0), max(nco, default=-1) + 1) + 1
+    zero = sp.Integer(0)
 
     def roots(C: float, R: float = 0.0) -> np.ndarray:
         Cq = sp.Rational(repr(float(C)))
-        Rq = sp.Rational(repr(float(R)))
-        poly = sp.Poly(Dx * (1 + s * Rq * Cq) + s * Cq * Nx, s)
-        return _scaled_roots(poly) / (2 * np.pi)
+        RCq = sp.Rational(repr(float(R))) * Cq
+        co = [dco.get(k, zero) + RCq * dco.get(k - 1, zero)
+              + Cq * nco.get(k - 1, zero) for k in range(deg, -1, -1)]
+        r = scaled_roots(co)
+        return r[np.argsort(np.abs(r))] / (2 * np.pi)
 
     return roots
 
@@ -683,7 +809,7 @@ def generate_candidates(system: MnaSystem, n_poles: int = 3,
     # single-stage (folded-cascode) compensation. Invisible to the
     # templates above: fc field case, 1 pF at the CL node gave PM 66
     # deg while no bridge in the vocabulary topped 61
-    A_v = _numeric_A(system)
+    A_v = numeric_A(system)
     Qm = np.array(A_v.diff(S).tolist(), dtype=complex)
     n = len(system.node_index)
     nodes = sorted(system.node_index, key=system.node_index.get)
@@ -795,6 +921,37 @@ def _flatness_db(T) -> float:
     return float(np.max(m) - m[0])
 
 
+def _prelude_T0(system: MnaSystem, probe: str, torn, cache):
+    """The uncompensated numeric loop gain T0 of a search, and the
+    content fingerprint of `torn` (None without it).
+
+    `torn` = (primitives, ground, cut) matching `system`. With a cut,
+    T0 is solved by halves through the tearing latency cache, so after
+    an edit only the changed half re-solves; without one, as for the
+    mirrored halves of a fully differential bench, the whole T0 is
+    still reused across runs under tearing.t0_key, the key the session
+    shares with the margin ledger."""
+    from .loopgain import loop_gain
+
+    if torn is None:
+        return loop_gain(system, probe, []), None
+    from .tearing import _fingerprint, split_loop_gain, t0_key
+
+    t_prims, t_ground, t_cut = torn
+    fp = _fingerprint(t_prims, t_ground)
+    if t_cut is not None:
+        return split_loop_gain(t_prims, t_ground, probe, t_cut, keep=[],
+                               cache=cache), fp
+    if cache is None:
+        return loop_gain(system, probe, []), fp
+    key = t0_key(fp, probe)
+    T0 = cache.get(key)
+    if T0 is None:
+        T0 = loop_gain(system, probe, [])
+        cache[key] = T0
+    return T0, fp
+
+
 def suggest_compensation(system: MnaSystem, probe: str, *,
                          goal: str = "mfm", pm_target: float = 60.0,
                          n_budget: int = 2, zeta_tol: float = 0.05,
@@ -854,7 +1011,6 @@ def suggest_compensation(system: MnaSystem, probe: str, *,
     Self-symmetric candidates (mirror maps the pair onto itself) stay
     single-ended -- the natural CMFB/tail candidates.
     """
-    from .loopgain import loop_gain
 
     def _say(msg, done=None, total=None):
         # the search's narration channel: a GUI forwards it to its log
@@ -868,26 +1024,9 @@ def suggest_compensation(system: MnaSystem, probe: str, *,
     # `cache`/`fp` without these parameters ever existing, so the
     # DEFAULT candidates path raised NameError (field: first Suggest
     # on the fc stb bench; every test passed candidates explicitly)
-    fp = None
     _say("uncompensated loop gain T0 (symbolic prelude, cached across "
          "re-runs)…")
-    if torn is not None:
-        from .tearing import _fingerprint, split_loop_gain
-        t_prims, t_ground, t_cut = torn
-        fp = _fingerprint(t_prims, t_ground)
-        if t_cut is not None:
-            T0 = split_loop_gain(t_prims, t_ground, probe, t_cut, keep=[],
-                                 cache=cache)
-        elif cache is not None:
-            key = ("suggest_T0", fp, probe)
-            T0 = cache.get(key)
-            if T0 is None:
-                T0 = loop_gain(system, probe, [])
-                cache[key] = T0
-        else:
-            T0 = loop_gain(system, probe, [])
-    else:
-        T0 = loop_gain(system, probe, [])
+    T0, fp = _prelude_T0(system, probe, torn, cache)
     budget = servo_bandwidth(T0, n_budget)
     _say(f"T0 done; attainable-bandwidth budget f_h = {budget:.3g} Hz")
 
@@ -974,6 +1113,8 @@ def suggest_compensation(system: MnaSystem, probe: str, *,
             else ""))
 
     out: list[Suggestion] = []
+    D_sys = None                     # det A, shared by every pair
+    Nz_num: dict = {}                # exact port numerators
     for i_cand, cand in enumerate(candidates):
         _say(f"screening {i_cand + 1}/{len(candidates)}: {cand.kind} "
              f"{cand.node_a} ↔ {cand.node_b or 'gnd'}",
@@ -982,7 +1123,15 @@ def suggest_compensation(system: MnaSystem, probe: str, *,
         twin = twins.get(id(cand))
         mult = 1 if twin is None else 2
         if twin is None:
-            roots = locus_family(system, *pair)
+            if D_sys is None:
+                singles = [(c.node_a, c.node_b) for c in candidates
+                           if twins.get(id(c)) is None]
+                try:
+                    D_sys, Nz_num = port_polys_exact(system, singles)
+                except MnaError:
+                    D_sys, Nz_num = system_det(system), {}
+            roots = locus_family(system, *pair, D=D_sys,
+                                 Nz=Nz_num.get(pair))
         else:
             roots = pair_locus_family(system, pair, twin)
         networks = (("C", [0.0]), ("series-RC", r_grid[1:]))
@@ -1206,7 +1355,6 @@ def suggest_multi_compensation(system: MnaSystem, probe: str, *,
     candidates (mirror maps the pair onto itself -- CMFB/tail positions) stay
     single-ended.
     """
-    from .loopgain import loop_gain
 
     if goal not in ("pm", "spec", "mfm"):
         raise ValueError(f"unknown goal {goal!r}")
@@ -1218,26 +1366,7 @@ def suggest_multi_compensation(system: MnaSystem, probe: str, *,
     # a goal change -- pays near zero symbolic determinants for the
     # unchanged circuit, and after an edit only the changed half of the
     # loop gain re-solves (docs/interp-speedup-plan.md S-E).
-    fp = None
-    if torn is not None:
-        from .tearing import _fingerprint, split_loop_gain
-        t_prims, t_ground, t_cut = torn
-        fp = _fingerprint(t_prims, t_ground)
-        if t_cut is not None:
-            T0 = split_loop_gain(t_prims, t_ground, probe, t_cut, keep=[],
-                                 cache=cache)
-        elif cache is not None:
-            # no usable cut (e.g. mirrored fd halves): still reuse the
-            # whole T0 across runs by content fingerprint
-            key = ("suggest_T0", fp, probe)
-            T0 = cache.get(key)
-            if T0 is None:
-                T0 = loop_gain(system, probe, [])
-                cache[key] = T0
-        else:
-            T0 = loop_gain(system, probe, [])
-    else:
-        T0 = loop_gain(system, probe, [])
+    T0, fp = _prelude_T0(system, probe, torn, cache)
     budget = servo_bandwidth(T0, n_budget)
 
     if candidates is None:

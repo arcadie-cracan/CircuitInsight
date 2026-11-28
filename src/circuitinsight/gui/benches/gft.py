@@ -14,6 +14,14 @@ class GFTBenchMixin:
         row.addWidget(QLabel("error ref:"))
         self.gft_ref_combo = QComboBox()
         self.gft_ref_combo.setMinimumWidth(120)
+        self.gft_ref_combo.setToolTip(
+            "The node the loop compares the fed-back signal with: the "
+            "other input of the error amplifier. Not a terminal of the "
+            "probe.")
+        # a reference the user picks stays; until then each probe gets
+        # the one the circuit suggests
+        self.gft_ref_combo.activated.connect(
+            lambda _i: setattr(self, "_gft_ref_user", True))
         row.addWidget(self.gft_ref_combo)
         self.gft_c_combo = QComboBox()
         self.gft_c_combo.addItems(["follower (c = −1)",
@@ -34,6 +42,23 @@ class GFTBenchMixin:
         v.addStretch(1)
         self._gft_tab = page
         return page
+
+    def _suggest_gft_ref(self, *_):
+        """Select the error reference the session suggests for the
+        current probe, unless the user chose one. The combo's first net
+        was the default before: vout, the probe's own node on a
+        follower, where the quartet does not exist."""
+        if getattr(self, "_gft_ref_user", False) or self.controller is None:
+            return
+        probe = self.probe_combo.currentText()
+        if not probe:
+            return
+        try:
+            ref = self.controller.gft_suggested_ref(probe)
+        except Exception:                         # noqa: BLE001
+            return
+        if ref and self.gft_ref_combo.findText(ref) >= 0:
+            self.gft_ref_combo.setCurrentText(ref)
 
     def run_gft(self):
         if self.controller is None:
@@ -123,6 +148,11 @@ class GFTBenchMixin:
         self.canvas.draw_idle()
         res = payload["residual"]
         sign = "+" if payload["c"] > 0 else "−"
+        # the launch label "GFT dissection at …" stayed on the status
+        # bar after the result, as if the job still ran
+        self.statusBar().showMessage(
+            f"GFT quartet at {payload['probe']}, error "
+            f"v({payload['ref']}) {sign} v(p)")
         head = payload.get("headline")
         tail = f" — {head}" if head else ""
         if res == 0.0:

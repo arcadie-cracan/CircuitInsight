@@ -14,7 +14,8 @@ from dataclasses import dataclass
 import numpy as np
 import sympy as sp
 
-from ..engine.mna import MnaError, TransferFunction, numeric_eval
+from ..engine.mna import (MnaError, TransferFunction, numeric_eval,
+                          tf_free_symbols)
 from ..units import eng
 
 S = sp.Symbol("s")
@@ -156,7 +157,7 @@ class SimplifiedTF(TransferFunction):
             return complex(e.xreplace(subs))
 
         lines = []
-        n_orig = len(self.original.expr.free_symbols) if self.original else 0
+        n_orig = len(tf_free_symbols(self.original)) if self.original else 0
         lines.append(
             f"simplified within {self.achieved_mag_err_db:.3f} dB / "
             f"{self.achieved_phase_err_deg:.2f} deg over "
@@ -437,7 +438,8 @@ def simplify_tf(
     npoints: int = 40,
 ) -> SimplifiedTF:
     subs = tf._subs_map()
-    missing = sorted(str(x) for x in (tf.expr.free_symbols - {tf.s}) - set(subs))
+    missing = sorted(str(x) for x in (tf_free_symbols(tf) - {tf.s})
+                     - set(subs))
     if missing:
         raise MnaError(f"simplify: no numeric value for symbols: {missing}")
 

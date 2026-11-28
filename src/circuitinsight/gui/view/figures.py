@@ -21,14 +21,31 @@ _FIGPALS = {
 }
 FIGPAL = dict(_FIGPALS["light"])
 
+def _drawable(fig) -> None:
+    """Give a collapsed figure a nominal size before drawing into it.
+    A canvas whose pane is collapsed (the other pane's full-height
+    toggle, or a splitter dragged shut) has a figure 0 px tall; its
+    axes transform is then singular and the first artist added raised
+    LinAlgError, which aborted the solve's done-handler: the status
+    never cleared and Solve stayed disabled. The canvas resets the
+    size from the widget on its next resize, so the nominal size is
+    never seen."""
+    w, h = fig.get_size_inches()
+    if w * fig.dpi < 4 or h * fig.dpi < 4:
+        fig.set_size_inches(max(w, 6.4), max(h, 4.0), forward=False)
+
 
 def set_fig_theme(name: str) -> None:
     """Point the data colors at the named theme ('light' | 'dark')."""
     FIGPAL.update(_FIGPALS[name])
 
-def _annotate_margins(ax1, ax2, result):
+def _annotate_margins(ax1, ax2, result, source: str = ""):
     """PM/GM markers for a loop-gain Result (pm_deg set by
-    session.loop_gain); silently nothing for ordinary transfers."""
+    session.loop_gain); silently nothing for ordinary transfers.
+    `source` names where the margins come from, "model" or "simulator":
+    the plot's PM and the Margins card can differ in the last digit, and
+    an unlabelled pair read as a contradiction (usability study)."""
+    src = f"{source} " if source else ""
     pm = getattr(result, "pm_deg", None)
     if pm is None:
         return
@@ -50,7 +67,7 @@ def _annotate_margins(ax1, ax2, result):
                 break
         else:
             y = y1 - 0.1 * (y1 - y0)
-        label = f"PM {pm:.1f}° @ {eng(result.pm_freq_hz, 'Hz')}"
+        label = f"{src}PM {pm:.1f}° @ {eng(result.pm_freq_hz, 'Hz')}"
         # the margin alone hides peaking: the closed-loop peak rides
         # on the same label (a 60 deg design can peak 23 dB)
         peak = getattr(result, "peak_db", None)
@@ -69,7 +86,7 @@ def _annotate_margins(ax1, ax2, result):
                     alpha=0.8)
         y0, y1 = ax1.get_ylim()
         ygm = -gm if y0 < -gm < y1 else y0 + 0.1 * (y1 - y0)
-        ax1.annotate(f"GM {gm:.1f} dB", xy=(result.gm_freq_hz, ygm),
+        ax1.annotate(f"{src}GM {gm:.1f} dB", xy=(result.gm_freq_hz, ygm),
                      xytext=(4, 4), textcoords="offset points",
                      fontsize=7, color="#CC79A7")
 
@@ -111,6 +128,7 @@ def bode_figure(result, fig=None, overlays=(), labels=None):
         warnings.filterwarnings("ignore", message=".*identical low and high.*",
                                 category=UserWarning)
         fig.clear()
+    _drawable(fig)
     ax1 = fig.add_subplot(2, 1, 1)
     ax2 = fig.add_subplot(2, 1, 2, sharex=ax1)
 
@@ -164,7 +182,7 @@ def bode_figure(result, fig=None, overlays=(), labels=None):
     for ax in (ax1, ax2):
         ax.grid(True, which="both", alpha=0.25, lw=0.4)
         ax.margins(x=0)
-    _annotate_margins(ax1, ax2, result)
+    _annotate_margins(ax1, ax2, result, "model")
     _pole_zero_ticks(ax1, result, f)
     # layout FIRST: the legend anchors to the axes' final position, so
     # it stays centered on the frequency axis, not on the figure.
@@ -191,6 +209,7 @@ def reference_figure(freqs, h, label, margins=None, fig=None):
         warnings.filterwarnings("ignore", message=".*identical low and high.*",
                                 category=UserWarning)
         fig.clear()
+    _drawable(fig)
     ax1 = fig.add_subplot(2, 1, 1)
     ax2 = fig.add_subplot(2, 1, 2, sharex=ax1)
     f = np.asarray(freqs, dtype=float)
@@ -209,7 +228,7 @@ def reference_figure(freqs, h, label, margins=None, fig=None):
         ax.grid(True, which="both", alpha=0.25, lw=0.4)
         ax.margins(x=0)
     if margins is not None:
-        _annotate_margins(ax1, ax2, margins)
+        _annotate_margins(ax1, ax2, margins, "simulator")
     fig.tight_layout(rect=(0, 0.06, 1, 1), pad=0.35)
     fig.subplots_adjust(right=0.985)
     figure_legend(fig, ax1)
@@ -382,6 +401,52 @@ def fidelity(result):
                  - np.degrees(np.unwrap(np.angle(hr))))
     return float(np.max(dmag)), float(np.max(dph))
 
+
+#: a loop gain's model-vs-simulator gap is judged where |T| is at least
+#: this many dB: the crossover and the gain margin live there, and far
+#: below it a lumped model leaving the simulator's device models costs
+#: no margin (Miller stb bench: within 1 dB to 100 MHz, 24.5 dB at
+#: 10 GHz where |T| is -45 dB)
+FIDELITY_LOOP_FLOOR_DB = -30.0
+#: any other response's gap is judged within this many dB of its peak,
+#: the floor the reduction enforces its band on
+FIDELITY_FLOOR_DB = 60.0
+
+
+def fidelity_window(result, loop: bool = False):
+    """The model-vs-simulator gap where the response matters, and the
+    whole sweep's for comparison, or None without a simulator curve.
+
+    `loop` judges a loop gain where the simulator's |T| is at least
+    FIDELITY_LOOP_FLOOR_DB; otherwise the window is within
+    FIDELITY_FLOOR_DB of the simulator's peak. Returns a dict: dmag,
+    dph (max in the window), lo, hi (the window's edges in Hz), floor
+    (its description), whole (True when the window is the whole sweep),
+    all_dmag, all_dph and f_worst (the whole sweep's worst point)."""
+    if result.h_ref is None:
+        return None
+    f = np.asarray(result.freqs, dtype=float)
+    h, hr = np.asarray(result.h), np.asarray(result.h_ref)
+    ref_db = 20 * np.log10(np.abs(hr))
+    dmag = np.abs(20 * np.log10(np.abs(h)) - ref_db)
+    dph = np.abs(np.degrees(np.unwrap(np.angle(h)))
+                 - np.degrees(np.unwrap(np.angle(hr))))
+    if loop:
+        mask = ref_db >= FIDELITY_LOOP_FLOOR_DB
+        floor = f"|T| ≥ {FIDELITY_LOOP_FLOOR_DB:g} dB"
+    else:
+        mask = ref_db >= np.max(ref_db) - FIDELITY_FLOOR_DB
+        floor = f"|H| within {FIDELITY_FLOOR_DB:g} dB of its peak"
+    if not mask.any():
+        mask = np.ones_like(mask)
+    k = int(np.argmax(dmag))
+    return {"dmag": float(np.max(dmag[mask])),
+            "dph": float(np.max(dph[mask])),
+            "lo": float(f[mask].min()), "hi": float(f[mask].max()),
+            "floor": floor, "whole": bool(mask.all()),
+            "all_dmag": float(dmag[k]), "all_dph": float(np.max(dph)),
+            "f_worst": float(f[k])}
+
 def error_figure(result, fig=None):
     """Residual against the AC sim, which two overlapping Bode curves cannot show.
 
@@ -392,11 +457,16 @@ def error_figure(result, fig=None):
 
     fig = fig if fig is not None else Figure(figsize=(5.2, 3.0))
     fig.clear()
+    _drawable(fig)
     if result.h_ref is None:
         ax = fig.add_subplot(1, 1, 1)
         ax.axis("off")
-        ax.text(0.5, 0.5, "no AC reference in this run", ha="center",
-                va="center", fontsize=9)
+        opened = getattr(result, "opened", None)
+        why = ("no AC reference: the simulator ran the closed loop, and "
+               f"this result opens it at {opened}" if opened
+               else "no AC reference in this run")
+        ax.text(0.5, 0.5, why, ha="center", va="center", fontsize=9,
+                wrap=True)
         return fig
 
     f = np.asarray(result.freqs, dtype=float)
@@ -417,8 +487,11 @@ def error_figure(result, fig=None):
     ax1.set_ylabel("Δ|H| (dB)")
     ax2.set_ylabel("Δphase (deg)")
     ax2.set_xlabel("frequency (Hz)")
-    ax1.set_title("model − AC sim   (blue: simplify budget, vs the full model)",
-                  fontsize=8)
+    ref = getattr(result, "ref_label", None) or "AC sim"
+    if not ref.startswith("exact"):
+        ref = "AC sim"
+    ax1.set_title(f"model − {ref}   (blue: simplify budget, vs the full "
+                  "model)", fontsize=8)
     # same recipe as the Bode above it: one shared frequency axis and
     # no x padding, so the residual sits visually aligned under the
     # main plots
@@ -440,6 +513,7 @@ def expr_figure(result, fig=None, fontsize: float = 11.0, base: bool = True,
     lines = _expr_lines(result, base=base, aliases=aliases)
     fig = fig if fig is not None else Figure(figsize=(7.0, 0.42 * len(lines) + 0.3))
     fig.clear()
+    _drawable(fig)
     ax = fig.add_axes([0.01, 0.0, 0.98, 1.0])
     ax.axis("off")
 

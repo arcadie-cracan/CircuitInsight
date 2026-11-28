@@ -49,7 +49,7 @@ import sympy as sp
 
 from ..engine.interp import (_PARALLEL_MIN_DETS, resolve_backend,
                              default_workers, usable_cpu_count)
-from ..engine.mna import S, MnaError, hybrid_split
+from ..engine.mna import S, MnaError, hybrid_split, numeric_A
 
 # lower bound on the spread-extrapolated alpha (best-case parallel amortization
 # still can't beat ~1/cores of the serial determinant work)
@@ -160,7 +160,7 @@ class Calibration:
     c_ring: float = 6.0e-6       # per result term: ring arithmetic, GCD
     c_prod: float = 2.5e-7       # per entry-times-minor product, per
                                  # unknown (the numbers grow with depth)
-    c_handover: float = 6.0e-6   # per result term and (1 + its factors),
+    c_handover: float = 2.0e-6   # per result term and (1 + its factors),
                                  # handed to sympy
     n_samples_direct: int = 0
     n_obs_direct: int = 0
@@ -377,10 +377,12 @@ class SolveEstimate:
     #: numerator plus denominator. None on every other path.
     minors: int | None = None
     terms: float | None = None
-    #: path 'expand': the conversion of the answer to coefficients of s,
-    #: TransferFunction.num_den, which tf() does not run but almost
-    #: everything after it does. NOT in `seconds`, which the solve's
-    #: own wall-clock calibrates. Priced per term of the answer.
+    #: path 'expand': the reading of the answer as coefficients of s
+    #: with the values in (TransferFunction._exact_coeffs, from the ring
+    #: polynomials the solve keeps), which tf() does not run but every
+    #: Result and plot does.
+    #: NOT in `seconds`, which the solve's own wall-clock calibrates.
+    #: Priced per term of the answer. The session's cost guard adds it.
     convert_s: float | None = None
 
     #: paths whose cost `seconds` actually models. 'direct' is NOT one of
@@ -471,17 +473,6 @@ class KeepPlan:
         return "\n".join(lines)
 
 
-def _numeric_A(system):
-    subs = {system.symbols[n]: sp.Rational(repr(v))
-            for n, v in system.values.items() if n in system.symbols}
-    free = set(system.symbols.values()) - {S} - set(subs)
-    if free:
-        raise MnaError(
-            f"estimate: all element values must be numeric; missing "
-            f"{sorted(str(s) for s in free)}")
-    return system.A.xreplace(subs)
-
-
 def _coeff_spread(A_num) -> float:
     """log10(max/min) over the nonzero magnitudes of the numeric matrix's
     constant and s-linear entries -- a permutation-invariant measure of the
@@ -505,12 +496,12 @@ def _probe(system) -> tuple[int, float, float]:
     s-degree exactly from finite differences, and times the evaluations."""
     from ..engine.interp import s_sweep_det
 
-    A = _numeric_A(system)
+    A = numeric_A(system, "estimate")
     dim = A.shape[0]
     spread = _coeff_spread(A)
     # SHARED with the all-numeric solver: these are the same determinants it
     # reconstructs D(s) from, so probing here does not make the solve that
-    # follows pay for them twice. hybrid_split and _numeric_A build the
+    # follows pay for them twice. hybrid_split and numeric_A build the
     # matrix identically (sp.Rational(repr(v))), which is what lets the
     # cache key match.
     vals, t_det = s_sweep_det(A, dim + 2)     # s-degree <= dim
@@ -561,7 +552,7 @@ def estimate_solve(analyzer, inp: str, out: str, keep,
         from ..engine.interp import (_s_degree_bound,
                                      s_sweep_det)
 
-        A_num = _numeric_A(system)
+        A_num = numeric_A(system, "estimate")
         L = _s_degree_bound(A_num) + 1
         vals, t_det = s_sweep_det(A_num, L)
         n_dets = 2 * L
@@ -588,7 +579,7 @@ def estimate_solve(analyzer, inp: str, out: str, keep,
         # bound the solver uses.
         from ..engine.interp import _s_degree_bound
 
-        L = _s_degree_bound(_numeric_A(system)) + 1
+        L = _s_degree_bound(numeric_A(system, "estimate")) + 1
         n_dets = 2 * L
         return SolveEstimate(
             keep=[], kept_names=[], grid_size=1, s_degree=s_deg,
@@ -658,13 +649,20 @@ def estimate_solve(analyzer, inp: str, out: str, keep,
                                   "direct" if path == "expand" else "qq"),
                          minors=minors, terms=terms,
                          convert_s=(None if terms is None
-                                    else _CONVERT_S_PER_TERM * terms),
+                                    else _READ_S_PER_TERM * terms),
                          startup_s=startup)
 
 
-#: num_den per term of the answer: 0.04 to 0.06 ms measured 2026-11-16 on
-#: ladders of 1597 to 75 025 terms in 16 to 24 symbols
-_CONVERT_S_PER_TERM = 6e-5
+#: reading the answer, per term: what every Result reads after the solve
+#: (the factored response, H(0), poles and zeros, the term count). A
+#: direct solve keeps its ring polynomials, and the exact coefficients
+#: come from them through FLINT (polydet.RingForm): 6 to 21 us measured
+#: 2026-11-19 on the four answers of 9 216 to 129 362 terms in 21 to 51
+#: symbols, the larger values with more symbols; below 2 000 terms the
+#: rooting dominates (20 to 60 us, on 0.01 to 0.03 s). Through sympy,
+#: num_den and then the coefficients, it was 0.15 to 0.34 ms, which a
+#: direct solve still pays without fmpq_mpoly (python-flint < 0.7)
+_READ_S_PER_TERM = 1.5e-5
 
 
 #: per-worker startup (spawn + sympy/circuitinsight import) before this
@@ -942,11 +940,16 @@ def _exact_terms(analyzer, inp: str, out: str, keep) -> int:
 def plan_keep(analyzer, inp: str, out: str, budget_s: float,
               metric: str = "complex", fmin: float | None = None,
               fmax: float | None = None, max_keep: int = 16,
-              max_terms: int | None = None) -> KeepPlan:
+              max_terms: int | None = None, price=None) -> KeepPlan:
     """Choose the largest band-ranked keep-set whose estimated symbolic
     solve fits `budget_s`. Ranks symbols by band_sensitivities(), then
     greedily adds them (most impactful first) while the estimate stays
     within budget.
+
+    `price`, a function of the keep list returning a SolveEstimate,
+    prices the ticks for another solve than the transfer: the loop gain
+    at a probe costs twice the transfer, and a plan priced as a transfer
+    opened its first Loop gain Solve with the over-the-budget dialog.
 
     `max_terms` adds a limit on the answer's size, numerator plus
     denominator. Time no longer bounds it: the expansion by minors
@@ -964,12 +967,16 @@ def plan_keep(analyzer, inp: str, out: str, budget_s: float,
     s_deg, t_det, spread = _probe(system)
     cache = (s_deg, t_det, system.A.shape[0], spread)   # estimate_solve order
 
+    if price is None:
+        def price(keep):
+            return estimate_solve(analyzer, inp, out, keep,
+                                  _probe_cache=cache)
+
     chosen: list[str] = []
-    est = estimate_solve(analyzer, inp, out, chosen, _probe_cache=cache)
+    est = price(chosen)
     counted_s, last_count_s = 0.0, None
     for name in ranked:                          # greedily add while it fits
-        e = estimate_solve(analyzer, inp, out, chosen + [name],
-                           _probe_cache=cache)
+        e = price(chosen + [name])
         if e.seconds > budget_s:
             break
         if max_terms is not None and e.terms is not None \

@@ -226,8 +226,15 @@ class StepResponse:
             ts = self.settling_time(eps)
             head = (f"step response: settles to {self.final:.6g} per unit step, "
                     f"within {band} after {eng(ts, 's')}")
-            os_, _ = self.overshoot()
-            if os_ > eps:
+            os_, t_os = self.overshoot()
+            if os_ > 1.0:
+                # past 100 % the percentage is of a final value that is
+                # small beside the peak: "overshoot 7.28e+06 %" on a
+                # supply transfer that settles to 14.65 u (usability
+                # rerun). The peak itself says what happens
+                head += (f"; peaks at {self.final * (1 + os_):.3g} per "
+                         f"unit step at {eng(t_os, 's')} before settling")
+            elif os_ > eps:
                 head += f"; overshoot {100 * os_:.3g} %"
         lines = [head]
         if self.frozen != (0, 0):

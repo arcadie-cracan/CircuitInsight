@@ -77,6 +77,34 @@ def test_gft_bench_exact_badge(qapp, tmp_path):
         type(w).settings_path = None
 
 
+def test_gft_reference_defaults_to_the_other_input(qapp, tmp_path):
+    """The error reference combo took its first net, vout: on a follower
+    with the probe in the feedback wire that is the probe's own node,
+    the null row vanishes and the first GFT Solve failed with "Singular
+    matrix". The circuit suggests the input pair's other gate, a
+    reference the user picks stays, and a probe terminal is refused
+    with a message that names the suggestion."""
+    from circuitinsight.engine.mna import MnaError
+
+    w = _win(tmp_path, FIX / "miller" / "tb_ota2s_stb.cin.json",
+             FIX / "miller" / "psf_stb")
+    try:
+        assert w.probe_combo.currentText() == "IPRB0"
+        assert w.gft_ref_combo.currentText() == "vin_p"
+        assert w.controller.gft_suggested_ref("IPRB0") == "vin_p"
+        w.gft_ref_combo.setCurrentText("net1")
+        w.gft_ref_combo.activated.emit(w.gft_ref_combo.currentIndex())
+        w._suggest_gft_ref()
+        assert w.gft_ref_combo.currentText() == "net1"   # the user's
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            with pytest.raises(MnaError, match="here vin_p"):
+                w.controller.gft_quartet("IPRB0", "VIND", "vout", "vout", -1)
+    finally:
+        w.close()
+        type(w).settings_path = None
+
+
 def test_match_decorations_unmatch_and_tint(qapp, tmp_path):
     """Match sets live on the Instances tree: every member wears 🔗n and
     the group tint; Unmatch with a linked member selected dissolves

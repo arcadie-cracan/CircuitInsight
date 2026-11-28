@@ -15,9 +15,10 @@ composer emits (`<g id="inst:NAME" class="device|block|glyph">`).
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QRectF, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QPainter, QPen
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtSvgWidgets import QGraphicsSvgItem
@@ -72,6 +73,121 @@ def _svg_darken(svg: str, sch: dict) -> str:
     s = s.replace('fill="#ffffff"', f'fill="{sch["paper"]}"')
     # default-black text inherits the label ink from the root
     return s.replace("<svg ", f'<svg fill="{sch["label"]}" ', 1)
+
+
+#: the ink floor: the narrowest a stroke may draw on screen, in
+#: logical pixels (see docs/schematic-zoom-legibility.md)
+INK_FLOOR_PX = 1.5
+#: ... and the smallest a junction dot may draw, its diameter
+INK_DOT_FLOOR_PX = 4.0
+#: ... and the outline a fill-only artwork shape -- an arrowhead --
+#: wears in its own ink, so it never shrinks below this blob
+INK_FILL_FLOOR_PX = 3.0
+
+_FLOOR_ID = re.compile(r'\s(?:id|inkscape:label)="[^"]*"')
+_FLOOR_SW_ATTR = re.compile(r'stroke-width="[^"]*"')
+_FLOOR_SW_CSS = re.compile(r'stroke-width:[^;"]*')
+# literal-prefix patterns: a leading guard made the scan 10x slower,
+# and no SVG attribute or CSS property but fill ends in fill= / fill:
+_FLOOR_FILL_ATTR = re.compile(r'fill="(?!none")[^"]*"')
+_FLOOR_FILL_CSS = re.compile(r'fill:(?!none\b)[^;"]*')
+_FLOOR_TEXT = re.compile(r'<text\b.*?</text>', re.S)
+
+_FLOOR_STYLE = re.compile(r'style="([^"]*)"')
+
+
+def _ink_key(color: str) -> str:
+    """A fill value comparable with the paper's QColor.name()."""
+    c = color.strip().lower()
+    c = {"white": "#ffffff", "black": "#000000"}.get(c, c)
+    if len(c) == 4 and c.startswith("#"):
+        c = "#" + "".join(ch * 2 for ch in c[1:])
+    return c
+
+
+def _floor_fill_style(decl: str, fill_px: float, paper: str) -> str:
+    """One library style declaration in the floor layer: a FILL-ONLY
+    shape -- fill set, stroke:none, the arrowheads -- is outlined in
+    its own fill ink, `fill_px` wide, so far out it reads as a blob
+    at least that size. Paper-colored and transparent fills stay
+    unlined: they are plates, not ink. Anything else passes."""
+    props = {}
+    for part in decl.split(";"):
+        k, sep, v = part.partition(":")
+        if sep:
+            props[k.strip()] = v.strip()
+    fill = props.get("fill", "none")
+    if (props.get("stroke") != "none" or fill == "none"
+            or fill.startswith("url(")
+            or props.get("display") == "none"
+            or props.get("fill-opacity", "1") in ("0", "0.0")
+            or _ink_key(fill) == paper):
+        return decl
+    props.update({"stroke": fill, "stroke-width": f"{fill_px:g}",
+                  "stroke-linejoin": "round", "fill": "none"})
+    return ";".join(f"{k}:{v}" for k, v in props.items())
+
+
+def _floor_dot_re():
+    """compose's junction dot, verbatim: <circle cx cy r=DOT_R fill/>
+    -- its fill is black on the paper, the wire ink once darkened."""
+    from ...schematic.compose import DOT_R
+
+    return re.compile(r'<circle cx="([^"]*)" cy="([^"]*)" r="'
+                      + re.escape(str(DOT_R)) + r'" fill="([^"]*)"/>')
+
+
+def _svg_ink_floor(svg: str, px: float, dot_px: float = 0.0,
+                   fill_px: float = 0.0,
+                   paper: str = "#ffffff") -> str | None:
+    """The ink-floor LAYER of a page: a standalone document, same
+    root and viewBox, holding a strokes-only copy of the drawing with
+    every stroke-width set to `px` and vector-effect="non-scaling-
+    stroke" -- QtSvg then strokes it `px` DEVICE pixels wide under
+    any view transform. Shown on top of the page, it covers a stroke
+    the zoom has thinned below `px`; a wider original stroke covers
+    it. The copy keeps every transform, color, dash and opacity of
+    its source, so the dark re-ink and the contributor colors carry
+    over; it drops fills, text and ids, so it never covers a fill or
+    a match-tint plate. A junction dot is a fill, so it is redrawn
+    instead as a near-zero segment stroked `dot_px` wide with round
+    caps: a disc `dot_px` device pixels across at any zoom, under
+    the page's own dot once that grows larger. A near-zero CIRCLE
+    stroked the same way drew almost nothing in QtSvg (measured).
+    The library's fill-only artwork -- the arrowheads -- is outlined
+    `fill_px` wide in its own ink (_floor_fill_style); compose's own
+    fills -- labels, plates, net names -- are attributes, not
+    styles, and stay out. None when there is nothing to floor."""
+    if px <= 0:
+        return None
+    try:
+        i = svg.index(">", svg.index("<svg")) + 1
+        j = svg.rindex("</svg>")
+    except ValueError:
+        return None
+    body = svg[i:j]
+    if not body.strip():
+        return None
+    c = _FLOOR_TEXT.sub("", _FLOOR_ID.sub("", body))
+    c = _FLOOR_SW_ATTR.sub(f'stroke-width="{px:g}"', c)
+    c = _FLOOR_SW_CSS.sub(f'stroke-width:{px:g}', c)
+    if fill_px > 0:
+        pk = _ink_key(paper)
+        c = _FLOOR_STYLE.sub(
+            lambda m: ('style="'
+                       + _floor_fill_style(m.group(1), fill_px, pk) + '"'),
+            c)
+    if dot_px > 0:
+        c = _floor_dot_re().sub(
+            lambda m: (f'<path d="M {m.group(1)} {m.group(2)} h 0.001" '
+                       f'stroke="{m.group(3)}" stroke-width="{dot_px:g}" '
+                       f'stroke-linecap="round"/>'), c)
+    c = _FLOOR_FILL_ATTR.sub('fill="none"', c)
+    c = _FLOOR_FILL_CSS.sub('fill:none', c)
+    return (svg[:i]
+            + f'<g class="ink-floor" fill="none" stroke-width="{px:g}" '
+              f'vector-effect="non-scaling-stroke">{c}</g>'
+            + svg[j:])
 
 
 _BODY_MEASURE_CACHE: dict = {}
@@ -176,6 +292,12 @@ class SchematicView(QGraphicsView):
         self._net_hl = None              # the selected net's wire run
         self._net_wires: dict = {}       # net -> [polyline (mm)], from
         self._sx = self._sy = 1.0        # the composer
+        #: the narrowest on-screen stroke, logical px; 0 turns it off
+        self.ink_floor_px = INK_FLOOR_PX
+        self._floored: list = []         # overlay items under the floor
+        self._floor_src: str | None = None   # page the layer copies
+        self._floor_item: QGraphicsSvgItem | None = None
+        self._floor_dpr = 1.0                # the ratio it was built at
 
     # ----------------------------------------------------------- content
     def load_svg(self, svg: str, instances: dict,
@@ -202,6 +324,11 @@ class SchematicView(QGraphicsView):
         self._net_hl = None
         self._net_wires = dict(net_wires or {})
         self._bounds = {}
+        self._floored = []
+        # the ink-floor layer is built from this page on the first
+        # zoom that needs it (_refloor), never at load
+        self._floor_src = svg
+        self._floor_item = None
         self._item = QGraphicsSvgItem()
         self._renderer = self._item.renderer()
         self._renderer.load(svg.encode("utf-8"))
@@ -248,10 +375,118 @@ class SchematicView(QGraphicsView):
     def fit(self) -> None:
         if self._item is not None:
             self.fitInView(self._item, Qt.KeepAspectRatio)
+            self._refloor()
 
     def zoom(self, factor: float) -> None:
         """Keyboard zoom about the view center (Virtuoso's ]/[)."""
         self.scale(factor, factor)
+
+    # every zoom path ends in one of these two; fitInView calls the
+    # C++ scale directly, so fit() re-floors itself
+    def scale(self, sx: float, sy: float) -> None:
+        super().scale(sx, sy)
+        self._refloor()
+
+    def setTransform(self, t, combine: bool = False) -> None:
+        super().setTransform(t, combine)
+        self._refloor()
+
+    # ------------------------------------------------------- ink floor
+    def _floor(self, item, nominal: float):
+        """Put an overlay item (selection box, cross-light box, wire
+        gradient, net run) under the ink floor: its pen keeps
+        `nominal` scene units, or the floor's pixels when wider.
+        The SVG page floors through its own layer (_svg_ink_floor);
+        overlay items
+        are few, so their pens are simply re-set on a zoom change --
+        a cosmetic second pen would double the alpha of the
+        translucent contributor inks."""
+        item.setData(0, float(nominal))
+        self._floored.append(item)
+        self._refloor_item(item, self._px_per_unit())
+        return item
+
+    def _px_per_unit(self) -> float:
+        t = self.transform()
+        return max(1e-9, (abs(t.m11() * t.m22() - t.m12() * t.m21()))
+                   ** 0.5)
+
+    def _refloor_item(self, item, ppu: float) -> None:
+        nominal = item.data(0)
+        if nominal is None:
+            return
+        w = max(float(nominal), self.ink_floor_px / ppu)
+        pen = item.pen()
+        if abs(pen.widthF() - w) > 1e-9:
+            pen.setWidthF(w)
+            item.setPen(pen)
+
+    def _floor_needed(self, ppu: float) -> bool:
+        """The page's 0.15 mm line drawn narrower than the floor."""
+        from ...schematic.compose import WIRE_STROKE
+
+        return (self.ink_floor_px > 0 and self._item is not None
+                and WIRE_STROKE * self._sx * ppu < self.ink_floor_px)
+
+    def _floor_layer(self):
+        """The page's ink-floor layer item, built once per page and
+        screen. The floor is DISPLAY-only, like the dark re-ink;
+        QtSvg's non-scaling strokes count device pixels, so a 2x
+        screen doubles the widths to keep them in logical pixels
+        (measured) -- and a window moved to a screen of another
+        ratio rebuilds the layer."""
+        dpr = self.devicePixelRatioF()
+        if self._floor_item is not None and dpr != self._floor_dpr:
+            try:
+                self._scene.removeItem(self._floor_item)
+            except RuntimeError:              # gone with the scene
+                pass
+            self._floor_item = None
+        if self._floor_item is None and self._floor_src is not None:
+            doc = _svg_ink_floor(
+                self._floor_src, self.ink_floor_px * dpr,
+                INK_DOT_FLOOR_PX * dpr, INK_FILL_FLOOR_PX * dpr,
+                paper=self.backgroundBrush().color().name())
+            self._floor_dpr = dpr
+            if doc is None:
+                return None
+            it = QGraphicsSvgItem()
+            it.renderer().load(doc.encode("utf-8"))
+            it.setElementId("")
+            it.setAcceptedMouseButtons(Qt.NoButton)
+            it.setZValue(1)                   # page 0, overlays 9-10
+            self._scene.addItem(it)
+            self._floor_item = it
+        return self._floor_item
+
+    def event(self, ev):
+        # a move to a screen of another pixel ratio: the layer's
+        # widths were built for the old one
+        if ev.type() == QEvent.DevicePixelRatioChange:
+            self._refloor()
+        return super().event(ev)
+
+    def _refloor(self) -> None:
+        if not hasattr(self, "_floor_item"):  # mid-__init__
+            return
+        ppu = self._px_per_unit()
+        # the page's floor layer: drawn only while the zoom thins the
+        # page's line below the floor -- at normal zooms the page
+        # draws once, exactly as composed
+        need = self._floor_needed(ppu)
+        layer = self._floor_layer() if need else self._floor_item
+        if layer is not None and layer.isVisible() != need:
+            layer.setVisible(need)
+        alive = []
+        for it in self._floored:
+            try:
+                if it.scene() is not self._scene:
+                    continue
+                self._refloor_item(it, ppu)
+            except RuntimeError:             # deleted with the scene
+                continue
+            alive.append(it)
+        self._floored = alive
 
     def pan_step(self, dx: int, dy: int) -> None:
         """Pan one keyboard step: a quarter of the viewport in the
@@ -289,7 +524,8 @@ class SchematicView(QGraphicsView):
         c = QColor(theme.SCH["select"])
         fill = QColor(c)
         fill.setAlpha(40)
-        self._hl = self._scene.addRect(sr, QPen(c, 0.6), QBrush(fill))
+        self._hl = self._floor(
+            self._scene.addRect(sr, QPen(c, 0.6), QBrush(fill)), 0.6)
         self._hl.setZValue(10)
 
     def scene_center(self, name: str):
@@ -318,10 +554,11 @@ class SchematicView(QGraphicsView):
             w = max(0.05, min(1.0, float(w)))
             r, _ = self._bounds[name]
             sr = self._item.mapRectToScene(r.adjusted(-1.5, -1.5, 1.5, 1.5))
-            it = self._scene.addRect(
+            it = self._floor(self._scene.addRect(
                 sr, QPen(QColor(213, 94, 0, int(60 + 180 * w)),
                          0.3 + 0.6 * w),
-                QBrush(QColor(213, 94, 0, int(12 + 95 * w))))
+                QBrush(QColor(213, 94, 0, int(12 + 95 * w)))),
+                0.3 + 0.6 * w)
             it.setZValue(10)
             self._hl_set.append(it)
 
@@ -457,7 +694,7 @@ class SchematicView(QGraphicsView):
             else:
                 pen = QPen(QColor(213, 94, 0, int(50 + 150 * ws)), 0.9)
             pen.setCapStyle(Qt.RoundCap)
-            it = self._scene.addPath(spath, pen)
+            it = self._floor(self._scene.addPath(spath, pen), 0.9)
             it.setZValue(9)
             self._hl_wires.append(it)
 
@@ -516,7 +753,8 @@ class SchematicView(QGraphicsView):
         c.setAlpha(200)
         pen = QPen(c, 1.0)
         pen.setCapStyle(Qt.RoundCap)
-        item = self._scene.addPath(self._item.mapToScene(path), pen)
+        item = self._floor(
+            self._scene.addPath(self._item.mapToScene(path), pen), 1.0)
         item.setZValue(10)
         self._net_hl = item
 
@@ -987,6 +1225,13 @@ class SchematicMixin:
 
         styles: dict = {}
         nets: dict = {}
+        # an applied compensation's removed parts are faded like the
+        # reduction's; its new branches stay drawn as the overlay
+        comp = c.compensation_summary()
+        for d in (comp or {}).get("removed", []):
+            ld = local(d)
+            if ld:
+                styles[ld] = STYLE_REMOVED
         summ = c.reduction_summary()
         if summ:
             for n in summ.get("nodes", []):

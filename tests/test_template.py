@@ -581,3 +581,24 @@ def test_coupled_roots_are_also_read_apart_with_what_that_costs(nested_gmc):
     text = pair.describe()
     assert "taken apart: ~ w0 = sqrt(" in text
     assert f"Q {1 / (2 * pair.damping):.3g}" in text           # Q beside zeta
+
+
+def test_a_long_form_is_counted_without_expanding_its_roots():
+    """A pair's sqrt(b^2 - 4ac) counts as one term: expanding inside it
+    multiplied out the squares and ran for minutes inside the designer
+    form of the five-transistor OTA's lowest-order model. Past the cheap
+    limit the count is an upper bound, and the line says "up to"."""
+    import time
+
+    xs = sp.symbols("x0:9")
+    big = sum(xs) ** 2
+    e = sp.Add(*[x * y for x in xs for y in xs[:5]]) \
+        + sp.sqrt(big ** 3 - 4 * sum(xs) * big)
+    t0 = time.perf_counter()
+    n, bound = template_mod._long_count([e])
+    assert time.perf_counter() - t0 < 2.0
+    assert not bound and n == len(sp.Add.make_args(sp.expand(
+        sp.Add(*[x * y for x in xs for y in xs[:5]])))) + 1
+    huge = sp.Mul(*[sum(xs[:6]) + k for k in range(1, 7)])
+    n, bound = template_mod._long_count([huge])
+    assert bound and n == 7 ** 6

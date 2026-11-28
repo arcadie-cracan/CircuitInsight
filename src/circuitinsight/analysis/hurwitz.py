@@ -205,6 +205,23 @@ def _char_poly(tf, feedback: str) -> list:
     return p
 
 
+def hurwitz_cost(tf, feedback: str = "loop") -> tuple[float, int]:
+    """(cost, largest) for the Lienard-Chipart conditions of tf: cost is
+    the product of the term counts of the n - 1 largest coefficients of
+    the characteristic polynomial, the size of the largest Hurwitz
+    determinant before it cancels, and largest the term count of the
+    largest coefficient. On the Miller bench the conditions took 0.6 s
+    at a cost of 540, 5.4 s at 2.7e4, 28 s at 2.5e5 and 83 s at 1.2e6,
+    while the loop gain itself solved in under a second."""
+    p = _char_poly(tf, feedback)
+    counts = sorted((len(sp.Add.make_args(c)) for c in p), reverse=True)
+    k = max(len(p) - 2, 1)
+    cost = 1.0
+    for c in counts[:k]:
+        cost *= c
+    return cost, (counts[0] if counts else 0)
+
+
 def _num(e, subs) -> sp.Float:
     """The value at the operating point as a 30-digit sympy Float, not a
     Python float: Hurwitz determinants of unscaled coefficients pass
@@ -402,14 +419,16 @@ def stability_boundary(tf, symbols, lo: float, hi: float, *,
     judged by the stability certificate, the roots of D - N; changes
     between grid points are bisected on a log scale to `rtol`. The
     symbols must be kept in `tf`. `feedback` as for hurwitz_conditions."""
-    from .marginledger import _closed_loop_roots, stability_certificate
+    from .stability import _closed_loop_roots, stability_certificate
 
     if isinstance(symbols, str):
         symbols = (symbols,)
     symbols = tuple(symbols)
     # tf.symbols names every element; the kept ones are those left in
     # the expression, the rest are exact numbers there
-    free = tf.expr.free_symbols
+    from ..engine.mna import tf_free_symbols
+
+    free = tf_free_symbols(tf)
     missing = [s for s in symbols
                if s not in tf.symbols or tf.symbols[s] not in free]
     if missing:

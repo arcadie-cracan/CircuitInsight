@@ -19,12 +19,30 @@ Eqs. 22-23), four readouts:
 
     T = (2*(A*D - B*C) - A + D) / (2*(B*C - A*D) + A - D + 1)      [Eq. 30]
 
+Every float evaluation of these reads -- the scans, the reduction
+pursuit, the compensation updater, the margin ledger's derivatives --
+goes through analysis.tianreads, which also documents why read C is
+taken on row p there.
+
 All readouts are Cramer ratios over the shared determinant Dt = det A, so T
 assembles into an exact rational in s (numerators Nb_v, Np_v from E1 and
 Nb_p, Nq_p from E2):
 
     T = [2*(Nb_v*Nq_p - Nb_p*Np_v) + Dt*(Nb_p + Np_v)]
         / [2*(Nb_p*Np_v - Nb_v*Nq_p) - Dt*(Nb_p + Np_v) + Dt**2]
+
+A symbolic solve uses a form of Eq. 30 that is linear in determinants.
+Let W = det(A with column b set to e_p and column q set to e_b). By
+Cramer's rule for two columns, W/Dt is the 2x2 determinant of the two
+solves on rows b and q, and with v_q = v_p - 1 under E1 it equals
+A - (A*D - B*C). The product term of Eq. 30 is therefore W, which up to
+sign is the minor of A with rows {b, p} and columns {b, q} removed, as
+the Desnanot-Jacobi identity says, and
+
+    T = -N / (Dt - N),   N = Np_v - Nb_p - 2 W
+
+with Np_v = adj[p, b] and Nb_p = adj[b, p]: four determinants of one
+matrix, and no product of two polynomials.
 
 Sign convention matches Spectre ``stb`` (which implements the same paper):
 arg T = +180 deg at DC, PM = arg T at |T| = 1, GM at arg T = 0. Validated
@@ -44,8 +62,11 @@ import numpy as np
 import sympy as sp
 
 from ..engine.mna import (MnaError, MnaSystem, S, TransferFunction,
-                          _det, hybrid_split, sanitize, solve_tf)
+                          _det, hybrid_split, numeric_A, numeric_subs,
+                          sanitize, solve_det_ratio)
 from ..keep import is_all
+from .tianreads import combine as tian_combine_reads
+from .tianreads import probe_rows, reads
 
 # the cancel-ops guard lives in engine.interp: one number for
 # every "skip the final cancel() when the expression is huge"
@@ -55,21 +76,10 @@ from ..engine.interp import _CANCEL_OPS_LIMIT, numeric_s_dets
 
 def _probe_nodes(system: MnaSystem, probe: str) -> tuple[int, int]:
     """Node-row indices (p, q) of the probe branch, from its incidence
-    column: +1 on the p row, -1 on the q row."""
-    ib = system.branch_index[probe]
-    n_nodes = len(system.node_index)
-    p = q = None
-    for i in range(n_nodes):
-        v = system.A[i, ib]
-        if v == 1:
-            p = i
-        elif v == -1:
-            q = i
-    if p is None or q is None:
-        raise MnaError(
-            f"probe {probe!r}: could not identify both branch nodes "
-            f"(is one side grounded? ground the loop elsewhere)")
-    return p, q
+    column: +1 on the p row, -1 on the q row. tianreads.probe_rows
+    does the lookup and checks that the branch is closed."""
+    r = probe_rows(system, probe)
+    return r.p, r.q
 
 
 class NumericTian:
@@ -77,36 +87,30 @@ class NumericTian:
     loop gain needs the series-voltage solve x_v = Z z (the system is
     built with input_name=probe, so z is the unit probe injection) and
     the p-node current solve x_i = Z[:, p] -- a COLUMN of the same
-    inverse. Six scalars combine into T, so a candidate's rank-one
-    update of Z updates T through the same six reads: the ac-ground
-    and removal scans price against the loop gain with the identical
-    one-inverse-per-frequency machinery they use for a transfer."""
+    inverse. Four scalars combine into T, so a candidate's rank-one
+    update of Z updates T through the same reads: the ac-ground and
+    removal scans price against the loop gain with the identical
+    one-inverse-per-frequency machinery they use for a transfer. The
+    reads and the combination are those of analysis.tianreads; read C
+    is taken on row `c`."""
 
     def __init__(self, system: MnaSystem, probe: str):
-        if probe not in system.branch_index:
-            raise MnaError(f"probe {probe!r} is not a voltage-defined "
-                           f"branch")
-        if system.z[system.branch_index[probe], 0] != 1:
-            raise MnaError(f"system was not built with "
-                           f"input_name={probe!r}")
-        self.ib = system.branch_index[probe]
-        self.p, self.q = _probe_nodes(system, probe)
+        self.probe_rows = probe_rows(system, probe, injected=True)
+        self.ib = self.probe_rows.ib
+        self.p, self.q = self.probe_rows.p, self.probe_rows.q
+        self.c = self.probe_rows.c
 
     #: the rows a scan must read/update per solve
     @property
     def rows(self):
-        return (self.ib, self.p, self.q)
+        return tuple(dict.fromkeys((self.ib, self.p, self.c)))
 
     @staticmethod
-    def combine(xv_ib, xv_p, xi_ib, xi_q):
-        """T from the four Tian reads (stb sign convention)."""
-        B = -xv_ib
-        D = xv_p
-        A = -xi_ib
-        C = xi_q
-        num = 2.0 * (A * D - B * C) - A + D
-        den = 2.0 * (B * C - A * D) + A - D + 1.0
-        return -num / den
+    def combine(xv_ib, xv_p, xi_ib, xi_c):
+        """T from the four Tian reads (stb sign convention): entries
+        ib and p of the series-voltage solve, ib and c of the current
+        solve."""
+        return tian_combine_reads(-xv_ib, xv_p, -xi_ib, xi_c)
 
     def response(self, Z, z):
         """T at one frequency from the full inverse Z and the probe
@@ -114,7 +118,7 @@ class NumericTian:
         xv = Z @ z
         xi = Z[:, self.p]
         return self.combine(xv[self.ib], xv[self.p],
-                            xi[self.ib], xi[self.q]), xv, xi
+                            xi[self.ib], xi[self.c]), xv, xi
 
 
 def numeric_loop_response(primitives, ground, probe, freqs,
@@ -126,11 +130,7 @@ def numeric_loop_response(primitives, ground, probe, freqs,
 
     system = build_mna(primitives, ground, probe, alias)
     tian = NumericTian(system, probe)
-    subs = {system.symbols[n]: sp.Float(v)
-            for n, v in system.values.items() if n in system.symbols}
-    A = system.A.xreplace(subs)
-    if set(A.free_symbols) - {S}:
-        raise MnaError("numeric loop response needs numeric values")
+    A = numeric_A(system, "numeric loop response")
     fn = sp.lambdify(S, A, "numpy")
     z = np.array(system.z.tolist(), dtype=complex).ravel()
     out = np.empty(len(freqs), dtype=complex)
@@ -172,20 +172,11 @@ def tian_determinants(system: MnaSystem, probe: str,
 
     progress: optional callable(done, total) over the sweep's
     determinants, as for solve_tf."""
-    if probe not in system.branch_index:
-        raise MnaError(
-            f"probe {probe!r} is not a voltage-defined branch; map the "
-            f"schematic iprobe to a 0 V vsource in the CIN")
-    ib = system.branch_index[probe]
-    if system.z[ib, 0] != 1:
-        raise MnaError(
-            f"system was not built with input_name={probe!r}; the probe's "
-            f"branch row must carry the unit series-voltage injection")
-    p, q = _probe_nodes(system, probe)
+    rows = probe_rows(system, probe, injected=True)
+    ib, p, q = rows.ib, rows.p, rows.q
     z_i = sp.zeros(system.A.rows, 1)
     z_i[p, 0] = 1                       # unit current into the p side (E2)
-    subs, _ = hybrid_split(system, [])
-    A_num = system.A.xreplace(subs)
+    A_num = numeric_A(system, "Tian determinants")
     z_v = system.z
 
     def cramer(col: int, z: sp.Matrix) -> sp.Matrix:
@@ -203,6 +194,23 @@ def tian_determinants(system: MnaSystem, probe: str,
         A_num, [cramer(ib, z_v), cramer(p, z_v),
                 cramer(ib, z_i), cramer(q, z_i)], progress)
     return {"Dt": Dt, **dict(zip(keys, nums))}
+
+
+def tian_linear(system: MnaSystem, probe: str) -> tuple[list, list]:
+    """Eq. 30 as -N/(Dt - N), linear in four determinants of the system
+    matrix (module docstring): the (num, den) combinations that
+    engine.mna.solve_det_ratio takes, each [(coefficient, reps)], reps
+    the columns replaced by unit vectors as (column, row) pairs. The
+    minor W rests on v_q = v_p - 1 under E1, which holds because
+    probe_rows has checked the branch row is exactly v_p - v_q."""
+    rows = probe_rows(system, probe)
+    ib, p, q = rows.ib, rows.p, rows.q
+    n_d = ((p, ib),)                    # Np_v = adj[p, b]: v_p under E1
+    n_a = ((ib, p),)                     # Nb_p = adj[b, p]: i_b under E2
+    w = ((ib, p), (q, ib))               # the second-order minor
+    N = [(1, n_d), (-1, n_a), (-2, w)]
+    return ([(-c, r) for c, r in N],
+            [(1, ())] + [(-c, r) for c, r in N])
 
 
 def tian_combine(d: dict):
@@ -228,61 +236,33 @@ def loop_gain(system: MnaSystem, probe: str, keep=(),
     injection RHS is in place. keep follows the tf() convention: [] (the
     default; None is its alias) fully numeric (the five Cramer
     determinants of tian_determinants, by solve_tf's numeric-s sweep),
-    [names] hybrid, ALL fully symbolic -- the injections route
-    through the same hybrid machinery as tf(), so kept symbols stay
-    symbolic in T."""
-    if probe not in system.branch_index:
-        raise MnaError(
-            f"probe {probe!r} is not a voltage-defined branch; map the "
-            f"schematic iprobe to a 0 V vsource in the CIN")
-    ib = system.branch_index[probe]
-    if system.z[ib, 0] != 1:
-        raise MnaError(
-            f"system was not built with input_name={probe!r}; the probe's "
-            f"branch row must carry the unit series-voltage injection")
-
-    p, q = _probe_nodes(system, probe)
-    z_i = sp.zeros(system.A.rows, 1)
-    z_i[p, 0] = 1                       # unit current into the p side (E2)
+    [names] hybrid, ALL fully symbolic -- one solve of the four
+    determinants of tian_linear by engine.mna.solve_det_ratio, routed
+    like tf(), so kept symbols stay symbolic in T."""
+    probe_rows(system, probe, injected=True)
 
     if not is_all(keep):
         keep = [] if keep is None else list(keep)
-    if not is_all(keep) and not keep:
-        # fully numeric: share one determinant across the four Cramer
-        # reads. Eq. 30 yields the classical return ratio (positive real
-        # at DC under negative feedback); Spectre's loopGain displays
-        # -T, and we follow the stb convention throughout
-        num, den = tian_combine(tian_determinants(system, probe,
-                                                  progress=progress))
-        expr = -num / den
-    else:
-        # hybrid / fully symbolic: four rational solves on the shared matrix
-        # (the series-voltage system as built, plus a z-swapped copy for the
-        # p-side current injection), combined per Eq. 30. Each solve is
-        # exact, so the nested rational is exact; cancel only when cheap.
-        # Each read narrates itself: the Log otherwise shows four
-        # unexplained evaluate/reconstruct cycles (field question).
-        sys_i = dataclasses.replace(system, z=z_i)
+    # Eq. 30 linear in four determinants of the one matrix, solved as
+    # one job and cancelled by one gcd, the numeric case included: the
+    # quadratic form of tian_combine carries det A in both numerator and
+    # denominator, and the numeric T kept it, at twice the degree, with
+    # coefficients no explanation of the numerals could match. The four
+    # rational solves combined through their products, which this also
+    # replaces, grew to the size of the answer before it cancels: a
+    # regulator with ten kept symbols reached millions of terms. Eq. 30
+    # yields the classical return ratio, positive real at DC under
+    # negative feedback; Spectre's loopGain displays -T, and the stb
+    # convention is followed throughout.
+    from ..phases import SOLVING, announce
 
-        def _say(k, what):
-            if note is not None:
-                # "solve", not the literature's "read(out)": the Log
-                # narrates COST, and each of these is a full rational
-                # solve with its own reconstruction, not an instant read
-                note(f"Tian solve {k}/4: {what}")
-
-        _say(1, "branch current under the voltage injection (B)")
-        Bv = -solve_tf(system, ib, keep, progress=progress).expr
-        _say(2, "p-node voltage under the voltage injection (D)")
-        Dv = solve_tf(system, p, keep, progress=progress).expr
-        _say(3, "branch current under the current injection (A)")
-        Ai = -solve_tf(sys_i, ib, keep, progress=progress).expr
-        _say(4, "q-node voltage under the current injection (C)")
-        Ci = solve_tf(sys_i, q, keep, progress=progress).expr
-        expr = -(2 * (Ai * Dv - Bv * Ci) - Ai + Dv) / \
-                (2 * (Bv * Ci - Ai * Dv) + Ai - Dv + 1)
-        if sp.count_ops(expr) <= _CANCEL_OPS_LIMIT:
-            expr = sp.cancel(sp.together(expr))
+    announce(note, SOLVING)
+    if note is not None:
+        note("Tian: det A, two cofactors and one second-order minor, "
+             "in one solve")
+    num, den = tian_linear(system, probe)
+    expr = solve_det_ratio(system, num, den, keep, progress=progress,
+                           note=note)
 
     return TransferFunction(expr=expr, values=dict(system.values),
                             symbols=dict(system.symbols))
@@ -310,27 +290,18 @@ def reduced_loop_gain(analyzer, probe: str, keep=(), *,
     from .sensitivity import (ReactanceReduction, _greedy_elimination,
                               _reactive_symbols, _stamp_derivatives)
 
-    system = analyzer.system(probe)
-    if probe not in system.branch_index:
-        raise MnaError(
-            f"probe {probe!r} is not a voltage-defined branch")
-    ib = system.branch_index[probe]
-    p, q = _probe_nodes(system, probe)
+    from .tianreads import denominator
 
-    subs, missing = {}, []
-    for name, symb in system.symbols.items():
-        v = system.values.get(name)
-        (missing.append(name) if v is None
-         else subs.__setitem__(symb, sp.Rational(repr(v))))
-    if missing:
-        raise MnaError(
-            f"reduced loop gain: no numeric value for {sorted(missing)}")
+    system = analyzer.system(probe)
+    rows = probe_rows(system, probe)
+
+    subs = numeric_subs(system, "reduced loop gain")
     A_v = system.A.xreplace(subs)
     P = np.array(A_v.xreplace({S: sp.Integer(0)}).tolist(), dtype=complex)
     Q = np.array(A_v.diff(S).tolist(), dtype=complex)
     z_v = np.array(system.z.T.tolist()[0], dtype=complex)
     z_i = np.zeros_like(z_v)
-    z_i[p] = 1.0
+    z_i[rows.p] = 1.0
 
     ndec = max(1.0, math.log10(fmax / fmin))
     freqs = np.logspace(math.log10(fmin), math.log10(fmax),
@@ -347,17 +318,24 @@ def reduced_loop_gain(analyzer, probe: str, keep=(), *,
             except np.linalg.LinAlgError:
                 out[j] = np.nan
                 continue
-            Bv, Dv = -xv[ib], xv[p]
-            Ai, Ci = -yi[ib], yi[q]
-            den = 2 * (Bv * Ci - Ai * Dv) + Ai - Dv + 1
-            out[j] = (-(2 * (Ai * Dv - Bv * Ci) - Ai + Dv) / den
-                      if den != 0 else np.nan)
+            r = reads(xv, yi, rows)
+            out[j] = (tian_combine_reads(*r) if denominator(*r) != 0
+                      else np.nan)
         return out
 
     params = _stamp_derivatives(system, subs)
     stamps = {name: (x0, BP, BQ) for name, x0, BP, BQ in params}
-    react = sorted(n for n in _reactive_symbols(analyzer) if n in stamps)
-    contrib = {c: stamps[c][0] * stamps[c][2] for c in react}
+    react_all = sorted(n for n in _reactive_symbols(analyzer)
+                       if n in stamps)
+    contrib = {c: stamps[c][0] * stamps[c][2] for c in react_all}
+    from ..keep import norm_keep_list
+
+    keepl = norm_keep_list(keep)
+    keep_set = set(() if is_all(keepl) else keepl)
+    # the ticked reactances stay in the model the elimination judges:
+    # never a candidate for removal, counted against the limit
+    tick = [n for n in react_all if n in keep_set]
+    react = [n for n in react_all if n not in keep_set]
 
     T_full = T_of(Q)
     m = np.isfinite(T_full) & (np.abs(T_full) > 0)
@@ -387,9 +365,12 @@ def reduced_loop_gain(analyzer, probe: str, keep=(), *,
         note, progress)
     baseline = float(err(Tr))
     final = errors[-1] if errors else baseline
-    met = bool(final <= crit.tol + 1e-12) and         (max_elements is None or len(selected) <= max_elements)
-    if note is not None and not met and             max_elements is not None and len(selected) > max_elements:
-        note(f"{len(selected)} reactance(s) remain above the order "
+    n_kept = len(selected) + len(tick)
+    met = bool(final <= crit.tol + 1e-12) and \
+        (max_elements is None or n_kept <= max_elements)
+    if note is not None and not met and \
+            max_elements is not None and n_kept > max_elements:
+        note(f"{n_kept} reactance(s) remain above the order "
              f"cap {max_elements}: the loop needs them to hold the "
              f"contract")
     red = ReactanceReduction(
@@ -397,18 +378,21 @@ def reduced_loop_gain(analyzer, probe: str, keep=(), *,
         tol_db=tol_db, freqs=freqs, metric="complex",
         sig_lo=float(freqs[sig].min()), sig_hi=float(freqs[sig].max()),
         strategy=strategy, met=met,
-        metrics=crit.metrics(freqs, Tr, sig))
+        metrics=crit.metrics(freqs, Tr, sig),
+        h_full=np.where(m, T_full, 0.0), criterion=crit, ticked=tick)
 
-    from ..keep import norm_keep_list
-
-    keepl = norm_keep_list(keep)
-    keep_set = set(() if is_all(keepl) else keepl)
     vals = dict(system.values)
     for n in react:
-        if n not in set(selected) | keep_set and n in vals:
+        if n not in set(selected) and n in vals:
             vals[n] = 0.0
+            red.zeroed.append(n)
+    # with the note: the Log otherwise falls silent after the pursuit
+    # for as long as the solve and its combination take
+    from ..phases import SOLVING, announce
+
+    announce(note, SOLVING)
     T = loop_gain(dataclasses.replace(system, values=vals), probe,
-                  keepl, progress=progress)
+                  keepl, progress=progress, note=note)
     return T, red
 
 

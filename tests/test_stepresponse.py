@@ -199,3 +199,16 @@ def test_report_carries_the_step_line_and_the_cache_is_shed():
     assert r.tf.step_response() is sr                       # cached per fmin
     assert sr.settling_time(1e-3) > 0
     assert "_step_responses" not in pickle.loads(pickle.dumps(r.tf)).__dict__
+
+
+def test_a_peak_far_above_a_small_final_value_is_given_as_the_peak():
+    """A supply transfer settles to 14.65 u but passes the step through
+    at high frequency first: "overshoot 7.28e+06 %" said nothing
+    (usability rerun). Past 100 % the line gives the peak itself."""
+    k, wz, wp = 1e-3, 2 * math.pi * 50.0, 2 * math.pi * 1e5
+    # H = k (1 + s/wz) / (1 + s/wp): final k, high-frequency gain k wp/wz
+    tf = _tf(k * (1 + S / sp.Float(wz)) / (1 + S / sp.Float(wp)))
+    sr = tf.step_response()
+    head = sr.describe()[0]
+    assert "overshoot" not in head
+    assert "peaks at 2 per unit step" in head and "before settling" in head

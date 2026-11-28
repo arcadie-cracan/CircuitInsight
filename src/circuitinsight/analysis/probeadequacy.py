@@ -28,8 +28,9 @@ from dataclasses import dataclass, field
 import numpy as np
 import sympy as sp
 
-from ..engine.mna import MnaError, MnaSystem, S, _det, hybrid_split
-from .compensate import LoopGainUpdater, _margins_of, _numeric_A
+from ..engine.mna import (MnaError, MnaSystem, S, _det, hybrid_split,
+                          numeric_A)
+from .compensate import LoopGainUpdater, _margins_of
 from .gft import _probe_indices
 
 
@@ -222,7 +223,7 @@ def assess_probe(system: MnaSystem, probe: str, *,
         freqs = np.logspace(2, 9, 281)
     freqs = np.asarray(freqs, dtype=float)
 
-    A_v = _numeric_A(system)
+    A_v = numeric_A(system)
 
     # ---- probe view: T on the grid, margins
     upd = LoopGainUpdater(system, probe, freqs)
@@ -278,25 +279,24 @@ def assess_probe(system: MnaSystem, probe: str, *,
         fpts = np.geomspace(freqs[0], freqs[-1], 6)
     fn = sp.lambdify(S, A_v, "numpy")
     dim = A_v.rows
-    ib = system.branch_index[probe]
-    ip = upd.ip
-    zv = np.zeros(dim, complex); zv[ib] = 1.0
-    zi = np.zeros(dim, complex); zi[ip] = 1.0
+    # the updater's probe rows and its reads: tianreads, C on row p
+    zv = np.zeros(dim, complex); zv[upd.ib] = 1.0
+    zi = np.zeros(dim, complex); zi[upd.ip] = 1.0
     base_T = {}
     Ms = {}
     for f in fpts:
         M = np.asarray(fn(2j * np.pi * f), complex)
         Ms[f] = M
-        base_T[f] = LoopGainUpdater._tian(np.linalg.solve(M, zv),
-                                          np.linalg.solve(M, zi), ip, ib)
+        base_T[f] = upd._tian(np.linalg.solve(M, zv),
+                              np.linalg.solve(M, zi))
     vis = []
     for name in gm_names:
         dM = eps * system.values[name] * stamps[name]
         rel = 0.0
         for f in fpts:
             M2 = Ms[f] + dM
-            t2 = LoopGainUpdater._tian(np.linalg.solve(M2, zv),
-                                       np.linalg.solve(M2, zi), ip, ib)
+            t2 = upd._tian(np.linalg.solve(M2, zv),
+                           np.linalg.solve(M2, zi))
             t0 = base_T[f]
             if abs(t0) > 0:
                 rel = max(rel, abs(t2 - t0) / abs(t0))

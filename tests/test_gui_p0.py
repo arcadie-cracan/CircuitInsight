@@ -110,7 +110,12 @@ def test_copy_latex_puts_tf_on_clipboard(qapp, win):
         win.open_session(str(FIX / "tb_ota5t.cin.json"), str(FIX / "psf"))
         win.solve_sync()
     assert win.a_copy_tex.isEnabled()
+    # the displayed form, as one align* block
     win.copy_latex()
+    text = QApplication.clipboard().text()
+    assert text.startswith(r"\begin{align*}") and "&=" in text
+    # the expanded H(s) has its own verb
+    win.copy_latex_expanded()
     text = QApplication.clipboard().text()
     assert text.startswith("H(s) = ")
     assert "s" in text and len(text) > 20
@@ -170,6 +175,79 @@ def test_progress_flags_an_estimate_that_has_been_blown(qapp, win):
     txt = win.progress.format()
     assert "(over)" in txt
     assert win._live_est > 1.5 * win._est_s
+
+
+def _fresh_run(win, run_est=None):
+    """The state _launch leaves before the worker starts."""
+    import time as _t
+
+    win._est_s = run_est
+    win._run_est = run_est
+    win._live_est = None
+    win._stage = None
+    win._t0 = _t.monotonic()
+    win._phase_totals, win._phase_runs = {}, {}
+    win._phase, win._phase_t0 = None, None
+    win._set_phase("preparing")
+
+
+def test_named_stages_label_the_bar_of_a_lowest_order_solve(qapp, win):
+    """A lowest-order solve is a pursuit, a solve of the pruned model, a
+    combination and a simplification. Its units used to be read as one
+    solver's: the pursuit as 'evaluating', all after it as
+    'reconstructing', projected from the pursuit's time (field report: a
+    stalled Tian combination shown as 'reconstructing', 5010 s against a
+    projected 32 s). The engine names each stage, and units count as a
+    solver's only in the solving stage."""
+    _fresh_run(win)
+    win._on_note("phase: pruning reactances")
+    win._on_progress(10, 73)
+    assert win.progress.format().startswith("pruning reactances 10/73")
+    win._on_progress(73, 73)                      # the pursuit's end ...
+    txt = win.progress.format()
+    assert txt.startswith("pruning reactances") and "reconstructing" not in txt
+    win._on_note("- CL removed -> error 0.37 (0 reactance(s) stay)")
+    win._on_note("phase: solving")
+    assert win.progress.format().startswith("solving")
+    win._on_progress(3, 28)                       # the solver's own units
+    assert win.progress.format().startswith("evaluating 3/28")
+    win._on_progress(28, 28)
+    assert win.progress.format().startswith("reconstructing")
+    win._on_note("phase: combining")
+    assert win.progress.format().startswith("combining")
+    win._on_note("phase: simplifying")
+    assert win.progress.format().startswith("simplifying")
+    log = win.logview.toPlainText()
+    assert "CL removed" in log                    # ordinary notes are logged
+    assert "phase: pruning reactances (at" in log
+    assert "phase: combining (at" in log
+    assert "projected total" not in log           # no pursuit-based projection
+    win._t0 = None
+
+
+def test_a_phase_projects_from_its_own_rate(qapp, win):
+    """Units done since the phase began, over the seconds since it began:
+    a solve that starts 60 s into a run and does 10 of 40 units in 10 s
+    ends near 60 + 40 s, not at 70 s / (10/40) = 280 s."""
+    _fresh_run(win)
+    win._on_note("phase: solving")
+    win._t0 -= 60.0                               # 60 s spent before it
+    win._on_progress(1, 40)                       # enters evaluating at 1
+    win._t0 -= 10.0
+    win._phase_t0 -= 10.0                         # 10 s into the phase
+    win._on_progress(11, 40)
+    assert 95 < win._live_est < 110
+    win._t0 = None
+
+
+def test_lowest_order_launch_quotes_no_estimate(qapp, win):
+    """The keep-set estimate prices the full model's exact solve: a
+    lowest-order pass neither quotes it nor teaches the time model
+    from it."""
+    assert win._estimate_kw({"form": "lowest"})["est_s"] is None
+    assert "prunes" in win._estimate_kw({"form": "lowest"})["est_why"]
+    assert win._estimate_kw({"form": "simplified"}) == {}
+    assert win._estimate_kw({}) == {}
 
 
 def test_open_error_text_diagnoses_stale_op(qapp):

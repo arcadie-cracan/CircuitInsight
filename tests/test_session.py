@@ -10,8 +10,10 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import sympy as sp
 
 from circuitinsight import SessionController
+from circuitinsight.session import _poly_terms
 
 FIX = Path(__file__).resolve().parent / "fixtures" / "spectre"
 
@@ -111,7 +113,8 @@ def test_solve_miller_dc_and_rhp_zero(miller):
     assert abs(r.poles_hz[0]) == pytest.approx(178.8, rel=0.03)     # dominant
     rhp = [z for z in r.zeros_hz if z.real > 0 and abs(z) < 1e9]
     assert len(rhp) == 1
-    assert any("right-half-plane" in w for w in r.warnings)
+    # an advisory about the circuit: a note, not a strip warning
+    assert any("right-half-plane" in n for n in r.notes)
 
 
 def test_hybrid_keep_with_matches(miller):
@@ -123,6 +126,63 @@ def test_hybrid_keep_with_matches(miller):
     assert r.dc_gain.real == pytest.approx(18786, rel=2e-2)
     assert "C" in r.tf_latex or "g" in r.tf_latex   # symbols survived to LaTeX
     miller.set_matches()                       # reset for other tests
+
+
+def _expanded_count(tf):
+    """The term count by its definition, for _n_terms to be held to."""
+    return sum(len(sp.Add.make_args(sp.expand(c)))
+               for poly in tf.num_den for _, c in poly.terms())
+
+
+def test_the_latex_of_a_result_waits_until_it_is_read(miller, monkeypatch):
+    keep = ["gm_I0_MP2", "I0.Cc"]
+    real = sp.latex
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("LaTeX rendered during the solve")
+
+    monkeypatch.setattr(sp, "latex", refuse)
+    r = miller.solve("VIND", "vout", keep=keep, reference=False, points=5)
+    monkeypatch.setattr(sp, "latex", real)
+    assert r.tf_latex == real(r.tf.expr)
+    assert r.dc_gain_latex == real(r.tf.dc_gain())
+
+
+@pytest.mark.parametrize("keep", [[], ["gm_I0_MP2"],
+                                  ["gm_I0_MP2", "I0.Cc", "CL"]])
+def test_the_term_count_is_that_of_the_expanded_coefficients(miller, keep):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        r = miller.solve("VIND", "vout", keep=keep, reference=False, points=5)
+    assert r.n_terms == _expanded_count(r.tf)
+
+
+def test_a_fully_symbolic_result_is_read_from_the_ring_form(ota5t):
+    """keep=ALL: the Result's term count, H(0), poles and zeros come from
+    the solve's ring polynomials, and equal what the expression gives."""
+    import dataclasses
+
+    from circuitinsight import ALL
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r = ota5t.solve("VIND", "vout", ALL, reference=False, points=5,
+                        max_seconds=None)
+    assert r.tf._ring_form() is not None
+    ref = dataclasses.replace(r.tf, ring=None)
+    assert r.n_terms == _expanded_count(ref)
+    assert r.tf._exact_coeffs == ref._exact_coeffs
+    assert r.dc_gain == pytest.approx(ref.dc_value(), rel=1e-12)
+    assert np.allclose(r.poles_hz, ref.poles(), rtol=1e-12, atol=0)
+    assert np.allclose(r.zeros_hz, ref.zeros(), rtol=1e-12, atol=0)
+    assert np.allclose(r.h, ref.numeric(r.freqs), rtol=1e-12, atol=0)
+
+
+def test_the_term_count_of_a_zero_polynomial_is_one():
+    x, y = sp.symbols("x y")
+    assert _poly_terms(sp.Poly(0, x, domain=sp.ZZ[y])) == 1
+    assert _poly_terms(sp.Poly(0, x)) == 1
+    assert _poly_terms(sp.Poly((y + 2) * x ** 2 + 3, x)) == 3
 
 
 # ------------------------------------------------------------------ planning
@@ -148,6 +208,26 @@ def test_rank_symbols(miller):
     scores = [s for _, s, _ in ranking]
     assert scores == sorted(scores, reverse=True)     # descending by influence
     assert any("gm" in n for n, _, _ in ranking)
+
+
+def test_the_plan_reads_the_opened_loop():
+    """suggest_keep, suggest_story_keep and rank_symbols take `opened`
+    and read the circuit with that probe cut, as the solve does: the
+    open-loop plan names the output conductances that set the open-loop
+    gain, the closed loop's none."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        c = SessionController.open(FIX / "miller" / "tb_ota2s_stb.cin.json",
+                                   FIX / "miller" / "psf_stb")
+    closed = set(c.suggest_keep("VIND", "vout", 10.0).keep)
+    opened = set(c.suggest_keep("VIND", "vout", 10.0, opened="IPRB0").keep)
+    assert not any(n.startswith("gds_") for n in closed)
+    assert {"gds_I0_MN3", "gds_I0_MP2"} <= opened
+    rank = [n for n, _, _ in c.rank_symbols("VIND", "vout",
+                                            opened="IPRB0")]
+    assert any(n.startswith("gds_") for n in rank[:8])
+    assert c.suggest_story_keep("VIND", "vout") != \
+        c.suggest_story_keep("VIND", "vout", opened="IPRB0")
 
 
 def test_simplify_stays_in_budget(miller):
@@ -268,7 +348,7 @@ def test_reduce_enforcement_window_is_honest_and_adjustable(ota5t):
         r200 = ota5t.reduce_solve("VIND", "vout", keep=[], tol_db=1.0,
                                   fmin=1.0, fmax=1e10, floor_db=200.0)
     assert "within 60 dB of peak" in r60.warnings[0]   # the relative form
-    assert "lower the enforcement floor" in r60.warnings[0]
+    assert "floor_db sets this" in r60.warnings[0]
     assert "10 GHz" in r200.warnings[0]        # full band, no caveat
     assert "part of the band" not in r200.warnings[0]
     n60 = int(r60.warnings[0].split(" reactance")[0].split()[-1])
@@ -404,6 +484,19 @@ def test_reduce_strategies_speak_the_designer_language():
         assert res.band_score_unit == "x budget"
     assert rj.mag_err_db == pytest.approx(rj.band_score * 3.0)
     assert pl.mag_err_db == pytest.approx(pl.band_score * 3.0)
+    # stability has no dB of its own: its figure is the displayed form's
+    # measured gain error against the full model on the band, not the
+    # coefficient simplification's error against the reduced model
+    full = c.solve("VIND", "vout", [], fmin=151.0, fmax=76.8e6)
+    f = np.logspace(np.log10(151.0), np.log10(76.8e6), 600)
+    worst = float(np.max(np.abs(20 * np.log10(
+        np.abs(r.tf.numeric(f)) / np.abs(full.tf.numeric(f))))))
+    assert r.mag_err_db == pytest.approx(worst, rel=0.25, abs=0.05)
+    # ...and a closed-loop transfer is told its margins mean nothing
+    closed = str(r.loop_state or "").startswith("closed loop")
+    said = any("belong to a loop gain" in w for w in r.warnings)
+    assert said == closed
+    assert not any("belong to a loop gain" in w for w in rj.warnings)
 
 
 def test_approximation_ledger_measures_not_sums(miller):
@@ -785,7 +878,10 @@ def test_impedance_forms_have_transfer_parity():
                                 fmin=1e3, fmax=1e7)
     assert not getattr(ex, "simplified", False)
     assert fo.simplified and not getattr(fo, "reduced_order", False)
-    assert abs(abs(fo.h[0]) / abs(ex.h[0]) - 1) < 0.05
+    # the exact plot starts under its lowest root: compare at 1 kHz
+    import numpy as np
+    f = np.array([1e3])
+    assert abs(abs(fo.tf.numeric(f)[0]) / abs(ex.tf.numeric(f)[0]) - 1)         < 0.05
     assert lo.simplified and lo.reduced_order
     # any simplified Z carries the exact solution as its reference
     for r in (fo, lo):
@@ -797,7 +893,8 @@ def test_impedance_forms_have_transfer_parity():
     assert lo.warnings and "reduced to 2 reactance" in lo.warnings[0]
     assert getattr(lo, "band_score", None) is not None
     assert lo.band_score <= 1.0
-    assert abs(abs(lo.h[0]) / abs(ex.h[0]) - 1) < 0.15
+    assert abs(abs(lo.tf.numeric(f)[0]) / abs(ex.tf.numeric(f)[0]) - 1) \
+        < 0.15
     with pytest.raises(MnaError, match="ground-referenced"):
         c.impedance_result({"node": "vout", "ref": "vin_p"},
                            form="lowest")
@@ -840,7 +937,10 @@ def test_loop_gain_forms_have_transfer_parity():
                          band_fmin=1e4, band_fmax=1e8)
     assert not getattr(ex, "simplified", False)
     assert fo.simplified and not getattr(fo, "reduced_order", False)
-    assert fo.n_terms < ex.n_terms
+    # the exact numeric T is already minimal here, six terms once the
+    # common det A of the quadratic Eq. 30 form is gone, so the pruning
+    # may find nothing to drop
+    assert fo.n_terms <= ex.n_terms
     assert abs(fo.pm_deg - ex.pm_deg) < 0.5
     assert lo.simplified and lo.reduced_order
     assert "reduced to 3 reactance(s)" in lo.warnings[0]
@@ -898,7 +998,7 @@ def test_rail_hung_port_and_seen_by_rank_as_z():
 
 def test_loop_gain_cost_gate():
     """The keep plan budgets the TRANSFER solve; the Tian hybrid costs
-    ~4x with the same ticks and nothing gated it -- on a fast machine
+    ~2x with the same ticks and nothing gated it -- on a fast machine
     the auto plan's set froze the bench for minutes (field report,
     2026-08-23). loop_gain now takes max_seconds and refuses over
     budget with the estimate and the way out, instantly; numeric T is
@@ -918,7 +1018,7 @@ def test_loop_gain_cost_gate():
         big = [n for n, _, _ in c.rank_symbols("VIND", "vout")][:11]
         est = c.estimate_loop("IPRB0", big)
     assert est.seconds is not None
-    assert est.n_dets % 4 == 0            # four rational solves
+    assert est.n_dets % 2 == 0            # four determinants, not two
     # the budget is derived from the estimate itself: absolute
     # thresholds broke when an earlier test left a different machine
     # calibration in the process (estimates are calibration-scaled)
@@ -931,6 +1031,19 @@ def test_loop_gain_cost_gate():
         warnings.simplefilter("ignore")
         r = c.loop_gain("IPRB0", max_seconds=budget)
     assert r.pm_deg is not None           # numeric: never gated
+    # the lowest order solves a pruned model the estimate cannot price,
+    # so it is not refused up front (field report: 411 s refused, a
+    # solve of 8.5 s); the exact form under the same budget is
+    few = big[:4]
+    with pytest.raises(SolveTooLarge):
+        c.loop_gain("IPRB0", keep=few, max_seconds=1e-9)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        lo = c.loop_gain("IPRB0", keep=few, form="lowest",
+                         strategy="plain",
+                         strategy_opts={"gain_db": 1.0, "phase_deg": 10.0},
+                         band_fmin=1.0, band_fmax=1e6, max_seconds=1e-9)
+    assert lo.reduced_order
 
 
 def test_impedance_forwards_progress_to_the_solver(monkeypatch):
@@ -1005,6 +1118,194 @@ def test_snap_unity_is_judged_against_the_achieved_score():
     assert k == 1.0 and err is None
 
 
+
+def test_the_snap_is_judged_on_the_reductions_band():
+    """The snap reads the band and the reference the reduction scored
+    against, not a plain solve on its default grid (field report: on
+    the Miller bench a 1 Hz-100 MHz contract was judged on 1 kHz-1 GHz,
+    where a 6 dB shift happened to fit, and the displayed gain moved
+    from -6.02 dB to 0 dB). The reported error is the displayed form's
+    own, measured on that band; the reduction's figure travels beside
+    it."""
+    from types import SimpleNamespace
+
+    import sympy as sp
+
+    from circuitinsight.analysis.criteria import PlainCriterion
+    from circuitinsight.session import _snap_on_band
+    from circuitinsight.analysis.simplify import SimplifiedTF
+
+    a, c, s = sp.symbols("a c s", positive=True)
+    vals, syms = {"a": 1e-3, "c": 1e-9}, {"a": a, "c": c}
+    form = SimplifiedTF(expr=sp.Float(0.5, 17) * a / (1 + s * c / a),
+                        values=vals, symbols=syms, s=s)
+    band = np.logspace(0, 6, 49)
+    crit = PlainCriterion(gain_db=1.0)
+
+    def elsewhere():
+        raise AssertionError("the reduction's reference was ignored")
+
+    # in band the full response IS the form: dividing 0.5 out moves it
+    # 6 dB away, and the snap is refused without a plain solve
+    red = SimpleNamespace(errors_db=[0.2], baseline_db=9.0, freqs=band,
+                          h_full=form.numeric(band))
+    tf, k, err, band_err, red_err = _snap_on_band(form, crit, red,
+                                                  elsewhere)
+    assert k == 1.0 and err is None and tf is form
+    assert band_err < 1e-9 and red_err == 0.2
+    # a reference 0.6 dB below unity gain: the snap is covered, and the
+    # reported error is the snapped form's measured 0.6 dB
+    red.h_full = form.numeric(band) * 2 * 10 ** (-0.6 / 20)
+    tf, k, err, band_err, red_err = _snap_on_band(form, crit, red,
+                                                  elsewhere)
+    assert abs(k - 0.5) < 1e-12 and err is not None
+    assert abs(band_err - 0.6) < 1e-6
+    # a reduction without a stored reference still reads the solve
+    red.h_full = None
+    full = SimpleNamespace(freqs=band, h=form.numeric(band))
+    tf, k, err, band_err, red_err = _snap_on_band(form, crit, red,
+                                                  lambda: full)
+    assert k == 1.0 and err is None
+
+
+def test_a_lowest_order_result_reports_its_displayed_form():
+    """The score a lowest-order result reports is the displayed form's,
+    on the reduction's band, and the coefficient simplification spends
+    only what the reduction left of the budget: on the Miller bench the
+    reduction met a 1 dB contract at 0.87 dB, and a simplification
+    given the whole budget again took the form on screen to 1.22 dB.
+    The Summary gives both figures."""
+    import warnings
+
+    from circuitinsight.session import SessionController
+
+    d = FIX / "miller"
+    keep = ["I0.Cc", "gm_I0_MP2", "gds_I0_MP2", "gds_I0_MN1"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(d / "tb_ota2s_stb.cin.json",
+                                   d / "psf_stb")
+        r = c.reduce_solve("VIND", "vout", keep, tol_db=1.0,
+                           fmin=1.0, fmax=1e8)
+        full = c.solve("VIND", "vout", [])
+    f = np.logspace(0, 8, 65)
+    hf = np.asarray(full.tf.numeric(f))
+    hs = np.asarray(r.tf.numeric(f))
+    worst = float(np.max(np.abs(20 * np.log10(np.abs(hs / hf)))))
+    assert r.mag_err_db <= 1.0
+    assert abs(r.mag_err_db - worst) < 0.1 * worst
+    assert "NOT MET" not in r.warnings[0]
+    assert any("measured on the displayed form" in d for d in r.details)
+
+
+def test_the_simplification_spends_what_the_reduction_left():
+    """The coefficient simplification's budgets are the share of the
+    contract the reduction did not spend; under an order cap, with the
+    budget already missed, a small share of the score the form carries."""
+    from types import SimpleNamespace
+
+    from circuitinsight.analysis.criteria import PlainCriterion
+    from circuitinsight.session import _collapse_share
+
+    crit = PlainCriterion(gain_db=1.0, phase_deg=10.0)
+    red = SimpleNamespace(errors_db=[0.75], baseline_db=9.0)
+    mag, ph = _collapse_share(crit, red, 1.0, 10.0)
+    assert abs(mag - 0.25) < 1e-12 and abs(ph - 2.5) < 1e-12
+    red.errors_db = [2.0]
+    mag, ph = _collapse_share(crit, red, 1.0, 10.0)
+    assert abs(mag - 0.1) < 1e-12 and abs(ph - 1.0) < 1e-12
+    red.errors_db = []                     # no reactance kept: baseline
+    red.baseline_db = 0.0
+    assert _collapse_share(crit, red, 1.0, 10.0) == (1.0, 10.0)
+
+
+def test_the_miller_lowest_order_keeps_its_in_band_gain():
+    """On the Miller bench the order-capped lowest-order transfer keeps
+    the full model's -6 dB at the bottom of a 1 Hz-100 MHz band: the
+    snap that would have shown 0 dB is refused on that band."""
+    import warnings
+
+    from circuitinsight.session import SessionController
+
+    d = FIX / "miller"
+    keep = ["I0.Cc", "gm_I0_MP2", "gds_I0_MP2", "gds_I0_MN1"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(d / "tb_ota2s_stb.cin.json",
+                                   d / "psf_stb")
+        r = c.reduce_solve("VIND", "vout", keep, strategy="plain",
+                           strategy_opts={"gain_db": 1.0,
+                                          "phase_deg": 10.0},
+                           fmin=1.0, fmax=1e8)
+        full = c.solve("VIND", "vout", [])
+    f = np.array([1.0])
+    got = 20 * np.log10(abs(complex(r.tf.numeric(f)[0])))
+    ref = 20 * np.log10(abs(complex(full.tf.numeric(f)[0])))
+    assert r.snap_factor == 1.0
+    assert abs(got - ref) < 0.5
+
+
+def test_the_simplification_is_chosen_by_measurement():
+    """The coefficient simplification tries a ladder of allowances and
+    keeps the fewest-terms form whose measured error stays within the
+    contract, never above 1x the collapse budgets; the looser rungs come
+    back as suggestions, only those that buy something; a rung that
+    fails verification drops out; a forced allowance is taken as
+    given."""
+    from types import SimpleNamespace
+
+    import pytest
+
+    from circuitinsight.analysis.criteria import PlainCriterion
+    from circuitinsight.engine.mna import MnaError
+    from circuitinsight.session import _simplify_on_budget
+
+    band = np.logspace(0, 6, 25)
+    ref = np.ones(len(band), dtype=complex)
+    # allowance -> (terms, uniform dB error of the simplified form); the
+    # errors are not monotone, as on the folded cascode
+    # None: the simplification cannot verify that allowance
+    table = {0.25: (40, 0.9), 0.35: None, 0.5: (28, 1.3),
+             0.75: (20, 0.5), 1.0: (18, 1.4), 1.5: (16, 0.4),
+             2.0: (15, 1.2)}
+
+    class Form:
+        def __init__(self, n, e):
+            self.n, self.e = n, e
+
+        def n_terms(self):
+            return self.n
+
+        def numeric(self, f):
+            return np.full(len(f), 10 ** (self.e / 20), dtype=complex)
+
+    class Reduced:
+        def simplify(self, mag_tol_db, phase_tol_deg, fmin, fmax):
+            got = table[round(mag_tol_db, 9)]
+            if got is None:
+                raise MnaError("simplify: even the unpruned TF failed "
+                               "verification")
+            return Form(*got)
+
+    crit = PlainCriterion(gain_db=1.0, phase_deg=10.0)
+    red = SimpleNamespace(errors_db=[0.75], baseline_db=9.0, freqs=band,
+                          h_full=ref, criterion=crit)
+    tf, simp = _simplify_on_budget(Reduced(), crit, red, 1.0, 10.0,
+                                   1.0, 1e6)
+    # rungs 0.25, 0.35, 0.5, 0.75, 1.0, 1.5, 2.0: within 1x the budget
+    # the fewest terms is 20 at 0.5x, from the 0.75 rung
+    assert (simp.share, simp.n_terms, tf.n) == (0.75, 20, 20)
+    assert abs(simp.err - 0.5) < 1e-9 and simp.limit == 1.0
+    # 16 terms at 0.4x is within the budget but needs 1.5x the collapse
+    # budgets: offered, not taken. 18 at 1.4x buys nothing over 15 at 1.2x
+    assert [(n, round(e, 6)) for _, n, e in simp.options] ==         [(16, 0.4), (15, 1.2)]
+    tf, simp = _simplify_on_budget(Reduced(), crit, red, 1.0, 10.0,
+                                   1.0, 1e6, share=1.5)
+    assert (simp.share, tf.n, simp.options) == (1.5, 16, ())
+    with pytest.raises(MnaError):
+        _simplify_on_budget(Reduced(), crit, red, 1.0, 10.0, 1.0, 1e6,
+                            share=0.35)
+
 def test_certificate_details_name_a_cap_below_the_bands_demand():
     """The Summary's certificate line distinguishes a cap the band fits
     under (order-optimal, or the named-components cost) from a cap BELOW
@@ -1071,4 +1372,276 @@ def test_story_keep_follows_the_capped_pursuit():
                                           "cap": 2}, fmin=1e3, fmax=1e8)
     assert r.reduced_order
     assert "reduced to 2 reactance(s)" in r.warnings[0]
-    assert "raise the cap" in r.warnings[0]
+    assert "raise the limit" in r.warnings[0]
+
+
+def test_a_result_says_whether_the_loop_is_closed():
+    """On an stb bench the probe closes the loop: a transfer or impedance
+    result says so, and opening the probe solves the open loop on the
+    same operating point, in every form. The usability study found every
+    emulated user reading the closed loop's -6 dB as a wrong gain."""
+    import warnings
+
+    from circuitinsight.session import SessionController
+
+    d = FIX / "miller"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(d / "tb_ota2s_stb.cin.json",
+                                   d / "psf_stb", cap_model="matrix")
+        c.set_matches(*c.suggest_matches())
+        closed = c.solve("VIND", "vout", [])
+        opened = c.solve("VIND", "vout", [], opened="IPRB0")
+        low = c.reduce_solve("VIND", "vout", ["gm_I0_MP2", "I0.Cc"],
+                             fmin=1.0, fmax=1e8, opened="IPRB0")
+        z = c.impedance_result({"node": "vout"})
+        t = c.loop_gain("IPRB0")
+    assert c.loop_probes() == ["IPRB0"]
+    assert closed.loop_state == "closed loop through IPRB0"
+    assert abs(closed.dc_gain_db + 6.02) < 0.05
+    assert opened.loop_state.startswith("open loop: IPRB0")
+    # VIND drives the pair through a 0.5 balun: the open loop sits 6 dB
+    # under the loop gain
+    assert abs(opened.dc_gain_db - (t.dc_gain_db - 6.02)) < 0.1
+    assert opened.h_ref is None                 # no closed-loop overlay
+    assert low.loop_state.startswith("open loop")
+    assert abs(low.dc_gain_db - opened.dc_gain_db) < 1.0
+    assert z.loop_state == "closed loop through IPRB0"
+    import pytest
+
+    from circuitinsight.engine.mna import MnaError
+    with pytest.raises(MnaError):
+        c.solve("IPRB0", "vout", [], opened="IPRB0")
+
+
+def test_an_unstable_reduced_model_is_flagged():
+    """A reduced model that grows a right-half-plane pole the full model
+    lacks is flagged first in its warnings."""
+    from types import SimpleNamespace
+
+    from circuitinsight.session import _flag_unstable_model
+
+    r = SimpleNamespace(poles_hz=[-1e6, 5e8], warnings=["headline"],
+                        unstable_model=False)
+    _flag_unstable_model(r, lambda: SimpleNamespace(poles_hz=[-1e6, -2e7]))
+    assert r.unstable_model and r.warnings[0].startswith("UNSTABLE MODEL")
+    assert r.warnings[1] == "headline"
+    same = SimpleNamespace(poles_hz=[5e8], warnings=[], unstable_model=False)
+    _flag_unstable_model(same, lambda: SimpleNamespace(poles_hz=[4e8]))
+    assert not same.unstable_model
+
+
+def test_the_pursuit_prefers_a_stable_reduction():
+    """Among the reactances that improve the error, the pursuit takes
+    one that keeps the full model's right-half-plane count: the five-
+    transistor OTA's lowest order had a pole near 538 MHz that the full
+    model lacks, and with the reactances left to the pursuit now has
+    none. Six ticked reactances fill the limit of six: the model is the
+    one they make, unstable here, flagged, and the Summary says why the
+    reduction could choose nothing."""
+    import warnings
+
+    import numpy as np
+
+    from circuitinsight.analysis.sensitivity import _rhp_count
+    from circuitinsight.session import SessionController
+
+    d = FIX / "ota5t"
+    opts = {"gain_db": 1.0, "phase_deg": 5.0, "cap": 6}
+    ticked = ["cjd_I0_MP1", "cjd_I0_MN1", "kdg_I0_MN1", "kgg_I0_MP1",
+              "kdd_I0_MP1", "kdg_I0_MP1"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(d / "tb_ota5t.cin.json", d / "psf",
+                                   cap_model="matrix")
+        c.set_matches(*c.suggest_matches())
+        r = c.reduce_solve("VIND", "vout", ["gm_I0_MN1", "gds_I0_MN1"],
+                           strategy="plain", strategy_opts=opts,
+                           fmin=1e3, fmax=1e9)
+        full = c.solve("VIND", "vout", [])
+        forced = c.reduce_solve("VIND", "vout", ticked, strategy="plain",
+                                strategy_opts=opts, fmin=1e3, fmax=1e9)
+    assert not any(np.real(p) > 0 for p in full.poles_hz)
+    assert not any(np.real(p) > 0 for p in r.poles_hz)
+    assert not r.unstable_model
+    assert forced.unstable_model
+    assert any("the ticked reactances alone, 6, fill" in d
+               for d in forced.details)
+    # the count: det(P + sQ) with a root at +1 rad/s
+    P = np.diag([1.0, 1.0])
+    assert _rhp_count(P, np.diag([1.0, 2.0])) == 0
+    assert _rhp_count(P, np.diag([-1.0, 2.0])) == 1
+
+
+@pytest.mark.slow
+def test_a_keep_plan_at_a_probe_is_priced_as_the_loop_gain():
+    """A session opened on its stb probe runs the loop gain first, which
+    costs twice the transfer; ticks priced as the transfer opened that
+    first Solve with the over-the-budget dialog."""
+    from circuitinsight.session import SessionController
+
+    d = FIX / "miller"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(d / "tb_ota2s_stb.cin.json",
+                                   d / "psf_stb")
+        budget = 5.0
+        tf_plan = c.suggest_keep("VIND", "vout", budget)
+        loop_plan = c.suggest_keep("VIND", "vout", budget, probe="IPRB0")
+        est = c.estimate_loop("IPRB0", loop_plan.keep)
+    assert est.seconds <= budget
+    assert len(loop_plan.keep) <= len(tf_plan.keep)
+    assert loop_plan.keep == tf_plan.keep[:len(loop_plan.keep)]
+
+
+@pytest.mark.slow
+def test_the_approximations_record_opens_the_loop_the_result_opened():
+    """A lowest-order result with the loop opened at the probe was
+    measured against the closed-loop imported circuit: 79 dB against
+    -6 dB read as 70x the allowed error, beside a headline of 0.9x. The
+    record now opens the same loop; with no matches its total is the
+    solve's own score."""
+    import dataclasses
+
+    from circuitinsight.session import SessionController
+
+    d = FIX / "miller"
+    kw = dict(strategy="plain",
+              strategy_opts={"gain_db": 1.0, "phase_deg": 5.0})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(d / "tb_ota2s_stb.cin.json",
+                                   d / "psf_stb")
+        r = c.reduce_solve("VIND", "vout",
+                           ["gm_I0_MN0", "gm_I0_MP2", "I0_Cc", "CL"],
+                           fmin=1e3, fmax=1e7, opened="IPRB0", **kw)
+        rep = c.approximation_report("VIND", "vout", result=r,
+                                     fmin=1e3, fmax=1e7, **kw)
+        closed = c.approximation_report(
+            "VIND", "vout", result=dataclasses.replace(r, opened=None),
+            fmin=1e3, fmax=1e7, **kw)
+    assert r.opened == "IPRB0"
+    assert rep["grand_score"] == pytest.approx(r.band_score, rel=1e-6)
+    assert "open loop" in rep["loop_state"]
+    assert closed["grand_score"] > 10 * rep["grand_score"]
+
+
+def test_after_apply_the_stb_curve_is_named_as_the_one_before():
+    """The run's stb is the amplifier before an applied compensation, so
+    a different PM is the compensation's effect: no "deviates from
+    Spectre stb" warning, a detail line with both margins, and the
+    reference labelled as the uncompensated amplifier's."""
+    m = FIX / "miller"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(m / "tb_ota2s_stb.cin.json",
+                                   m / "psf_stb")
+        r = c.apply_compensation(
+            "IPRB0", [dict(node_a="I0.net1", node_b="vout",
+                           C=3.78e-12, R=3.75e3)],
+            removed=("I0.Cc", "I0.Rz"))
+    assert not any("deviates from Spectre stb" in w for w in r.warnings)
+    note = [d for d in r.details if "before the applied compensation" in d]
+    assert note and f"{r.pm_deg:.1f}°" in note[0]
+    assert r.ref_label.endswith(", before the compensation")
+
+
+@pytest.mark.slow
+def test_lowest_order_starts_from_the_ticked_reactances():
+    """A ticked reactance is in the model the reduction judges, never a
+    candidate, and stays in the solve; the rest the reduction chooses.
+    Left out of the judging and added back for the solve, three ticked
+    capacitances made the five-transistor OTA's default lowest order a
+    different model from the one judged stable, with a right-half-plane
+    pole at 2.91 GHz (usability rerun)."""
+    o = FIX / "ota5t"
+    keep = ["gm_I0_MN1", "gds_I0_MN1", "cjd_I0_MP1", "gds_I0_MP1",
+            "cjd_I0_MN1", "kdd_I0_MN1", "gm_I0_MP1", "kgg_I0_MP1",
+            "kdd_I0_MP1", "kgd_I0_MP1", "kdg_I0_MN1", "kgd_I0_MN1"]
+    opts = {"gain_db": 1.0, "phase_deg": 5.0, "cap": 6}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(o / "tb_ota5t.cin.json", o / "psf",
+                                   cap_model="matrix")
+        c.set_matches(*c.suggest_matches())
+        reactive = set(c.reactive_symbols())
+        letters = [k for k in keep if k not in reactive]
+        free = c.reduce_solve("VIND", "vout", letters, strategy="plain",
+                              strategy_opts=opts, fmin=1e3, fmax=1e9)
+        all8 = c.reduce_solve("VIND", "vout", keep, strategy="plain",
+                              strategy_opts=opts, fmin=1e3, fmax=1e9)
+    ticked = [k for k in keep if k in reactive]
+    assert len(ticked) == 8
+    # the reduction's own choice: the model it judged stable is the one
+    # shown
+    assert not free.unstable_model
+    assert all(np.real(p) < 0 for p in free.poles_hz)
+    # eight ticked capacitances stay in, above the limit of six, and the
+    # Summary says so
+    assert not set(ticked) & set(all8.zeroed)
+    assert any(d.startswith("the ticked reactances alone, 8, exceed")
+               for d in all8.details)
+
+
+# ------------------------------------------------- usability rerun, 7 to 9
+def test_a_supply_transfer_reads_as_its_rejection(miller):
+    """VSUP feeds vdd!: a transfer from it is marked, and the Summary's
+    headline reads the rejection, 1/|H|, without a sign flip by hand."""
+    from circuitinsight.gui.view.report import summary_text
+
+    assert miller.supply_sources() == ["VSUP"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        r = miller.solve("VSUP", "vout")
+        v = miller.solve("VIND", "vout")
+    assert r.from_supply and not v.from_supply
+    head = summary_text(r).split("\n\ndetail\n")[0]
+    want = -20 * np.log10(abs(complex(r.dc_gain)))
+    assert f"supply rejection: {want:.1f} dB at DC" in head
+    assert "supply rejection" not in summary_text(v)
+
+
+def test_the_output_impedance_with_the_loop_opened():
+    """The stb probe cut for signals gives the open-loop output
+    impedance, far above the closed loop's few ohms."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        stb = SessionController.open(FIX / "miller" / "tb_ota2s_stb.cin.json",
+                                     FIX / "miller" / "psf_stb")
+        closed = stb.impedance_result({"node": "vout"})
+        opened = stb.impedance_result({"node": "vout"}, opened="IPRB0")
+    assert abs(opened.dc_gain) > 1000 * abs(closed.dc_gain)
+    assert "IPRB0" in (opened.loop_state or "")
+    assert opened.loop_state != closed.loop_state
+
+
+def test_the_designer_form_gives_its_numerals_units(miller):
+    """The A0 formula keeps lumped conductances as numerals; the form
+    says they are in siemens."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        r = miller.simplify("VIND", "vout",
+                            keep=["gm_I0_MP2", "gm_I0_MN0", "I0.Cc", "CL"],
+                            mag_db=1.0, phase_deg=5.0)
+        miller.attach_template(r)
+    line = next(ln for ln in r.template_text.splitlines()
+                if ln.startswith("numerals: "))
+    assert "is in S, a conductance" in line
+
+
+def test_stability_on_a_closed_loop_transfer_is_flagged():
+    """The Stability strategy reads margins; the closed loop through the
+    stb probe has none, so the result says so, and the opened loop does
+    not."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        stb = SessionController.open(FIX / "miller" / "tb_ota2s_stb.cin.json",
+                                     FIX / "miller" / "psf_stb")
+        kw = dict(strategy="stability", strategy_opts={}, fmin=1e3,
+                  fmax=1e8)
+        closed = stb.reduce_solve("VIND", "vout", [], **kw)
+        opened = stb.reduce_solve("VIND", "vout", [], opened="IPRB0", **kw)
+    assert closed.warnings[0].startswith("reduced")
+    assert any("belong to a loop gain" in w and "closed loop through IPRB0"
+               in w for w in closed.warnings)
+    assert not any("belong to a loop gain" in w for w in opened.warnings)

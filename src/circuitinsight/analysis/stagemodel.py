@@ -412,16 +412,12 @@ def _tian(G, C, w, p, q, ib):
     """Tian's loop gain at a probe kept in the matrix: the 0 V branch ib
     between nodes p and q. Two injections on the one matrix, a unit
     voltage in series with the branch and a unit current into p, and four
-    reads; the combination and the sign are those of analysis.loopgain,
-    so that the result is what loop_gain() returns."""
-    A = G[None] + 1j * w[:, None, None] * C[None]
-    rhs = np.zeros((len(w), G.shape[0], 2), dtype=complex)
-    rhs[:, ib, 0] = 1.0
-    rhs[:, p, 1] = 1.0
-    x = np.linalg.solve(A, rhs)
-    B, D = -x[:, ib, 0], x[:, p, 0]
-    A_, Cq = -x[:, ib, 1], x[:, q, 1]
-    return -(2.0 * (A_ * D - B * Cq) - A_ + D) / (2.0 * (B * Cq - A_ * D) + A_ - D + 1.0)
+    reads: tianreads.sweep, so that the result is what loop_gain()
+    returns. The reduction keeps the branch row as it is, since that row
+    touches no eliminated node, and the sweep checks it is still closed."""
+    from .tianreads import ProbeRows, sweep
+
+    return sweep(G, C, w, ProbeRows(ib, p, q))
 
 
 def _respond(G, C, b0, b1, w, at):
@@ -883,7 +879,7 @@ def _diodes(system, prims, alias, kept, orig=None):
     controlled by the node itself: a diode-connected device, the source of
     a cascode. Such a node relays a current; it is not a stage, whatever
     the ratio of the mirror."""
-    from .marginledger import _collect_stamps
+    from .stamps import collect_stamps as _collect_stamps
 
     stamps, vals, _ = _collect_stamps(system, prims, alias)
     out, selfgm = set(), {}
@@ -1361,7 +1357,7 @@ def stage_model(analyzer, inp: str, out=None, *, opened=None,
     which on an ideal hand model merges a stage into the next. opened: as
     for tf()."""
     from ..engine.mna import build_mna
-    from .marginledger import _collect_stamps
+    from .stamps import collect_stamps as _collect_stamps
 
     gnd = set(analyzer.flat.ground)
     alias = dict(analyzer._alias)

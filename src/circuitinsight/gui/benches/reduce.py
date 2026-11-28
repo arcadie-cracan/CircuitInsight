@@ -10,6 +10,24 @@ from PySide6.QtWidgets import (
 from .. import theme
 from .. import view
 
+
+
+#: what a share is, said once above every attribution list: a designer
+#: read gds_MP2 +97 % beside gds_MN0 +91 % as a split of 100 % that
+#: did not add up (usability rerun). A share is the log-sensitivity
+#: p dc/dp / c (analysis/explain.py); for a ratio, the difference of
+#: its two coefficients' shares, which is the ratio's own.
+SHARE_MEANING = ("a share is the change of the number per 1 % change of "
+                 "the parameter: +97 % reads 0.97 % up for 1 % more; one "
+                 "term carries several parameters, so shares overlap and "
+                 "need not add up to 100 %")
+
+class _RankFailed:
+    """A ranking that raised, carried to the GUI thread with its reason."""
+
+    def __init__(self, why: str):
+        self.why = why
+
 class ReduceBenchMixin:
     # --------------------------------------------------------- compensation
     def _reduce_candidates_col(self):
@@ -143,12 +161,41 @@ class ReduceBenchMixin:
         self._reduce_plot_base = None
         return col
 
+    @staticmethod
+    def explain_gate(r):
+        """(ok, why) for the two explanations of a shown result. They read
+        a transfer or a loop gain, closed or opened at its probe: an
+        impedance result is not theirs yet, and asking failed with an
+        engine error that replaced the result on screen (usability
+        study)."""
+        if r is None:
+            return False, "solve first"
+        if str(getattr(r, "out", "")).startswith(("Z(", "Z seen by ")):
+            return False, ("the explanations cover transfers and loop "
+                           "gains, not impedances")
+        return True, ""
+
+    def _gate_explain_actions(self, r):
+        ok, why = self.explain_gate(r)
+        for a, tip in ((self.a_explain, "Explain the numbers"),
+                       (self.a_explain_deep, "Explain per numeral")):
+            a.setEnabled(ok)
+            a.setToolTip(tip if ok else f"{tip}: {why}")
+
+    def _explain_refused(self) -> bool:
+        ok, why = self.explain_gate(self.result)
+        if not ok:
+            self.statusBar().showMessage(f"not explained: {why}")
+        return not ok
+
     def explain_per_numeral(self):
         """Analysis menu: the deep pass — every collapsed numeral of the
         current expression resolved individually. Needs the result's
         symbolic keep set (the numerals ARE the collapsed complements of
         those letters)."""
         if self.controller is None or self.result is None:
+            return
+        if self._explain_refused():
             return
         keep = self.result.keep if isinstance(self.result.keep, list) else []
         if not keep:
@@ -157,6 +204,8 @@ class ReduceBenchMixin:
                             "info")
             return
         inp, out = self.result.inp, self.result.out
+        zeroed = tuple(getattr(self.result, "zeroed", ()))
+        opened = getattr(self.result, "opened", None)
 
         def run(cb):
             # the float64 circle kernel (~20x): slots and values stay
@@ -165,13 +214,15 @@ class ReduceBenchMixin:
             # its progress (which includes a hidden plain solve when the
             # display is a lowest-order form) starts moving immediately
             deep = self.controller.explain_per_numeral(
-                inp, out, keep=keep, progress=cb, fast=True)
+                inp, out, keep=keep, zeroed=zeroed, progress=cb, fast=True,
+                opened=opened)
             # the coefficient-level stories ride along (seconds next to
             # the deep sweep): they fill the A0/p1/z1 line hovers, which
             # are ratio attributions over whole coefficients -- without
             # them the formula-line numerals kept showing the run-me
             # prompt even after the deep pass
-            self.controller.explain_numerals(inp, out, keep=keep)
+            self.controller.explain_numerals(inp, out, keep=keep,
+                                             zeroed=zeroed, opened=opened)
             return deep
 
         # (the deep handler re-renders the CURRENT result; its keep is
@@ -216,10 +267,13 @@ class ReduceBenchMixin:
             rkeep = (self.result.keep
                      if isinstance(self.result.keep, list) else ())
             coarse = self.controller.cached_numerals(
-                self.result.inp, self.result.out, keep=rkeep)
+                self.result.inp, self.result.out, keep=rkeep,
+                zeroed=tuple(getattr(self.result, "zeroed", ())),
+                opened=getattr(self.result, "opened", None))
             if coarse:
                 from ...analysis.explain import ratio_lines
-                lines += ["ratio attribution — the DISPLAYED numerals "
+                lines += [SHARE_MEANING,
+                          "ratio attribution — the DISPLAYED numerals "
                           "(shares subtract in a ratio):"]
                 lines += ["  " + ln
                           for ln in ratio_lines(
@@ -229,13 +283,25 @@ class ReduceBenchMixin:
                   "expression, kept letters excluded):"]
         lines += ["  " + st.describe() for st in stories
                   if st.contributors]
-        self.summary.setPlainText(self.summary.toPlainText()
-                                  + "\n\n" + "\n".join(lines))
+        r = self.result
+        if r is not None:
+            # kept with the result, placed under its headline
+            self._per_numeral_text = (r, "\n".join(lines))
+            led = getattr(self, "_shown_ledger", None)
+            rep, eqs = (led[1], led[2]) if led and led[0] is r \
+                else (None, ())
+            self.summary.setPlainText(
+                self._summary_with_extras(r, rep, eqs))
+        else:
+            self.summary.setPlainText("\n".join(lines))
         self.tabs.setCurrentIndex(0)             # Summary
         self._render_expr()                      # fine hovers go live
+        approx = sum(1 for st in stories if st.approx)
+        tail = (f"; {approx} marked ≈ could not be confirmed — keep fewer "
+                f"symbols for the exact pass" if approx else "")
         self.statusBar().showMessage(
             f"numerals resolved: {len(stories)} (see Summary — and hover "
-            f"the numerals in the Expression tab)")
+            f"the numerals in the Expression tab){tail}")
 
     def run_removal_scan(self):
         if self.controller is None:
@@ -313,8 +379,19 @@ class ReduceBenchMixin:
         self._job_finished()
         lines = ["pole attribution (nudge-verified):"]
         lines += ["  " + a.describe() for a in atts]
-        self.summary.setPlainText(self.summary.toPlainText()
-                                  + "\n\n" + "\n".join(lines))
+        r = self.result
+        if r is not None:
+            # kept with the result and placed under its headline by
+            # every later render (usability rerun: it was appended at
+            # the end, and a re-render dropped it)
+            self._pole_attribution = (r, "\n".join(lines))
+            led = getattr(self, "_shown_ledger", None)
+            rep, eqs = (led[1], led[2]) if led and led[0] is r \
+                else (None, ())
+            self.summary.setPlainText(
+                self._summary_with_extras(r, rep, eqs))
+        else:
+            self.summary.setPlainText("\n".join(lines))
         self.tabs.setCurrentIndex(0)             # Summary
         self.statusBar().showMessage(
             f"poles attributed: {len(atts)} (see Summary)")
@@ -335,15 +412,29 @@ class ReduceBenchMixin:
         display is what makes the value-keyed hovers land."""
         if self.controller is None or self.result is None:
             return
+        if self._explain_refused():
+            return
         r = self.result
         inp, out = r.inp, r.out
         keep = r.keep if isinstance(r.keep, list) else []
+        zeroed = tuple(getattr(r, "zeroed", ()))
+        opened = getattr(r, "opened", None)
 
         def run(cb):
-            cur = self.controller.attach_template(
-                self.controller.solve(inp, out, keep, progress=cb))
-            stories = self.controller.explain_numerals(inp, out, keep=keep,
-                                                       progress=cb)
+            if out.startswith("T@") or getattr(r, "simplified", False):
+                # a loop gain is not re-solved through the transfer
+                # solver, nor is a simplified result, whose re-solve is
+                # the exact one: it replaced the shown lowest order with
+                # the full order. The stories read the model the shown
+                # result was solved on.
+                cur = r
+            else:
+                cur = self.controller.attach_template(
+                    self.controller.solve(inp, out, keep, progress=cb,
+                                          opened=opened))
+            stories = self.controller.explain_numerals(
+                inp, out, keep=keep, zeroed=zeroed, progress=cb,
+                opened=opened)
             return cur, stories
 
         self._launch(
@@ -365,14 +456,15 @@ class ReduceBenchMixin:
             # _show composes the summary WITH the (now cached) stories
             self._show(cur, push_history=False)
         else:
-            # APPEND, never recompose: other advisories (scan, pole
-            # attribution) live in the summary as appended blocks and
-            # a recompose would drop them -- the composer covers the
-            # re-render paths, this covers the in-place one
-            txt = self.summary.toPlainText()
-            if "the numbers, explained" not in txt:
-                self.summary.setPlainText(
-                    txt + "\n\n" + self._stories_text(stories))
+            # recompose: the composer places the stories, the pole
+            # attribution and the per-numeral pass under the headline
+            # and keeps the approximations record (usability rerun: an
+            # appended answer sat at the end of the Summary)
+            led = getattr(self, "_shown_ledger", None)
+            rep, eqs = (led[1], led[2]) if led and led[0] is cur \
+                else (None, ())
+            self.summary.setPlainText(
+                self._summary_with_extras(cur, rep, eqs))
         self.tabs.setCurrentIndex(0)             # Summary
         self._render_expr()                      # numeral hovers go live
         self.statusBar().showMessage(
@@ -385,6 +477,7 @@ class ReduceBenchMixin:
         stories survive later async re-renders."""
         from ...analysis.explain import ratio_lines
         lines = ["the numbers, explained (kept symbols excluded):",
+                 SHARE_MEANING,
                  "ratio attribution — what shapes each DISPLAYED numeral "
                  "(shares subtract in a ratio, so the common gm chain "
                  "cancels):"]
@@ -761,12 +854,32 @@ class ReduceBenchMixin:
         self._rerank_after_rewrite("ranking the restored symbols …")
         self._set_strip("circuit: back to as-imported", "info")
 
-    def _rerank_after_rewrite(self, status: str, eqs=(), ranker=None):
+    def _rerank_after_rewrite(self, status: str, eqs=(), ranker=None,
+                              replan: bool = False,
+                              same_circuit: bool = False,
+                              extra_ticks=()):
         """The keep table after the circuit changed under it: rank the
         working circuit off the GUI thread and refill, keeping every
         tick whose symbol still exists and mapping a ticked lump
         member onto its equivalent. Until it lands the table is empty
-        and the estimate says why."""
+        and the estimate says why.
+
+        replan: when the ticks are still the automatic plan the open made,
+        tick the new ranking's top symbols instead, as many as the plan
+        had -- the impedance re-rank, where the transfer's plan hid the
+        gds terms Z depends on (usability study). Ticks the user made are
+        never replaced. extra_ticks joins such a re-plan: the gds of the
+        devices whose drain is an impedance target's node, which set its
+        low-frequency value below the band the ranking weighs (second
+        rerun: the open-loop Z0 = 1/(gds_MN3 + gds_MP2) came out with no
+        device named until they were ticked by hand).
+
+        same_circuit: the symbols are unchanged (a new in/out pair, band
+        or impedance target), so the old rows stay on screen, locked,
+        until the new ranking lands: an emptied table read as "no
+        symbols" in the usability rerun, and a Solve in the gap ran
+        without the ticks. A ranking that fails says so and leaves the
+        table as it was."""
         c = self.controller
         # a later rerank supersedes this one: without the sequence, a
         # fast mode cycle lands a stale ranking (e.g. Z's) after the
@@ -778,15 +891,36 @@ class ReduceBenchMixin:
         for e in eqs:
             for m in e.get("members", []):
                 absorbed[m.replace(".", "_")] = e["name"]
-        self.keep_tbl.setRowCount(0)
+        kept = same_circuit and self.keep_tbl.rowCount() > 0
+        if kept:
+            self.keep_tbl.setEnabled(False)
+        else:
+            self.keep_tbl.setRowCount(0)
+            self._refresh_tick_count()
         self.estimate_lbl.setText(f"estimate: — ({status})")
         try:
             inp, out = self._io()
         except Exception:
+            self.keep_tbl.setEnabled(True)
             return
 
         def land(ranking):
-            if self.controller is not c or ranking is None                     or seq != getattr(self, "_rank_seq", 0):
+            if self.controller is not c                     or seq != getattr(self, "_rank_seq", 0):
+                return
+            if ranking is None or isinstance(ranking, _RankFailed):
+                self.keep_tbl.setEnabled(True)
+                why = (ranking.why if isinstance(ranking, _RankFailed)
+                       else "no ranking for this response")
+                shown = ("; the previous ranking is shown" if kept
+                         else "")
+                self.estimate_lbl.setText(
+                    f"estimate: — (ranking failed: {why}{shown})")
+                # the estimate line is rewritten by the next estimate;
+                # the strip keeps the failure in view
+                self._set_strip(
+                    f"the symbols could not be ranked: {why}"
+                    + ("; the table shows the previous ranking" if kept
+                       else ""), "warn")
                 return
             names = {r[0] if isinstance(r, (tuple, list)) else
                      getattr(r, "name", r) for r in ranking}
@@ -796,15 +930,40 @@ class ReduceBenchMixin:
                     keep.add(s)
                 elif absorbed.get(s) in names:
                     keep.add(absorbed[s])
+            auto = set(getattr(self, "_auto_ticks", ()) or ())
+            if replan and was and was == auto:
+                order = [r[0] if isinstance(r, (tuple, list)) else
+                         getattr(r, "name", r) for r in ranking]
+                keep = set(order[:len(was)])
+                node = [n for n in extra_ticks
+                        if n in names and n not in keep]
+                keep |= set(node)
+                self._auto_ticks = set(keep)
+                self.statusBar().showMessage(
+                    f"ticks re-planned for this target: its "
+                    f"{len(keep) - len(node)} strongest contributors"
+                    + (f" and the gds at the node, {', '.join(node)}"
+                       if node else "")
+                    + " (ticks you set are kept)")
             self._fill_keep_table(ranking, checked=sorted(keep))
             self._update_estimate()
 
         # rank over the band the plot shows (see _rerank_for_z: the
         # feature-spanned default can collapse to a single resonance)
         lo, hi = self.band_slider.values()
-        self._run_bg(ranker or (lambda: c.rank_symbols(inp, out,
-                                                       fmin=lo, fmax=hi)),
-                     land)
+        op = self._opened()
+        rank = ranker or (lambda: c.rank_symbols(inp, out,
+                                                 fmin=lo, fmax=hi,
+                                                 opened=op))
+
+        def guarded():
+            # _run_bg drops a failure silently; the table must not wait
+            try:
+                return rank()
+            except Exception as exc:              # noqa: BLE001
+                return _RankFailed(f"{type(exc).__name__}: {exc}")
+
+        self._run_bg(guarded, land)
 
     def _plot_reduction(self, nodes, removals=()):
         """The bench's plot: the as-imported response (solid) against

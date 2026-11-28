@@ -883,6 +883,71 @@ def solve_tf_interp_batch(tasks, keep: list[str],
         Ak[:, col] = system.z
         Aks.append(Ak)
 
+    gens, den_rep, num_reps = interp_dets(sys0, kept, A, Aks, progress)
+    den = _rep_expr(den_rep, gens)
+    nums = [_rep_expr(r, gens) for r in num_reps]
+    # map reciprocal interpolation variables back: u -> 1/R
+    back = {
+        iv: sp.Integer(1) / sys0.symbols[n]
+        for iv, n in zip(gens[1:], kept)
+        if n in sys0.reciprocal
+    }
+    if back:
+        den = sp.together(den.xreplace(back))
+        nums = [sp.together(n_.xreplace(back)) for n_ in nums]
+    out = []
+    for (system, _), num in zip(tasks, nums):
+        expr = num / den
+        if sp.count_ops(num) + sp.count_ops(den) <= _CANCEL_OPS_LIMIT:
+            expr = sp.cancel(expr)
+        out.append(TransferFunction(
+            expr=expr, values=dict(system.values),
+            symbols=dict(system.symbols)))
+    return out
+
+
+def _tensor_rep(tensor: dict) -> dict:
+    """A coefficient tensor as {(s exponent, *kept exponents): Rational}."""
+    rep = {}
+    for exps, vec in tensor.items():
+        for es, c in enumerate(vec):
+            if c:
+                rep[(es,) + tuple(exps)] = sp.Rational(
+                    int(c.numerator), int(c.denominator))
+    return rep
+
+
+def _expr_rep(expr: sp.Expr, gens: list) -> dict:
+    """An expanded polynomial over gens in the form of _tensor_rep."""
+    if expr == 0:
+        return {}
+    return {m: sp.Rational(c)
+            for m, c in sp.Poly(expr, *gens).as_dict().items() if c}
+
+
+def _rep_expr(rep: dict, gens: list) -> sp.Expr:
+    if not rep:
+        return sp.Integer(0)
+    return sp.Poly(rep, *gens).as_expr()
+
+
+def interp_dets(sys0: MnaSystem, kept: list[str], A: sp.Matrix,
+                Aks: list, progress=None,
+                reduced: bool = True) -> tuple[list, dict, list]:
+    """(gens, det A, [det Ak, ...]) by the multilinear interpolation:
+    each determinant as {(exponent of s, *exponents of the kept
+    variables): Rational}, over gens = [s, *kept variables], where a kept
+    resistance R is carried as u = 1/R. A is the system matrix with every
+    symbol but the kept ones substituted; each Ak is A with columns
+    replaced by constant vectors, which cannot raise the degree in any
+    variable, so the grid of A serves them all. The grid is walked once
+    and det A evaluated once per point (the Tan-Shi shape); a single Ak
+    may take the mod-p backends. reduced=False keeps out the one backend
+    that returns the pair divided by its common factor (ratfun): a caller
+    that combines the determinants needs them as they are.
+
+    The engine of solve_tf_interp_batch, which divides each det Ak by
+    det A, and of mna.solve_det_ratio, which combines them linearly."""
     syms = [sys0.symbols[n] for n in kept]
     degs = [max(1, sys0.stamp_counts.get(n, 1)) for n in kept]
     recip = [n in sys0.reciprocal for n in kept]
@@ -936,7 +1001,7 @@ def solve_tf_interp_batch(tasks, keep: list[str],
 
     def gather() -> list:
         gtasks = [(idx, point_pairs(idx)) for idx in all_idx]
-        n_dets = len(gtasks) * len(s_pts) * (1 + len(tasks))
+        n_dets = len(gtasks) * len(s_pts) * (1 + len(Aks))
         workers = default_workers()
         # A ProcessPoolExecutor started from a process that has already imported
         # a Qt binding deadlocks under the 'spawn' start method (the GUI/tests
@@ -1014,11 +1079,13 @@ def solve_tf_interp_batch(tasks, keep: list[str],
         grid_K *= len(g)
     n_dense = grid_K * L * 2
     den_t = None
-    num_ts = [None] * len(tasks)
+    num_ts = [None] * len(Aks)
     reduced_ok = False
     fell_back = False
     fb_reason = None          # WHY, not just that
-    backend = resolve_backend(n_dense) if len(tasks) == 1 else "qq"
+    backend = resolve_backend(n_dense) if len(Aks) == 1 else "qq"
+    if backend == "ratfun" and not reduced:
+        backend = "qq"
     binfo: dict = {}
     if backend in ("zp", "bot", "ratfun") and grids:
         pay_num = pay_nums[0]
@@ -1089,7 +1156,7 @@ def solve_tf_interp_batch(tasks, keep: list[str],
                  for idx, dd, _ in raw}
         num_ts = [{idx: _matvec(svinv, [QQ(p, q) for p, q in nns[i]])
                    for idx, _, nns in raw}
-                  for i in range(len(tasks))]
+                  for i in range(len(Aks))]
         for a, g in enumerate(grids):
             rows = _vinv_rows(g)
             den_t = _transform_axis(den_t, rows, a)
@@ -1101,13 +1168,13 @@ def solve_tf_interp_batch(tasks, keep: list[str],
         progress(1, 1)
 
     den_ok = reduced_ok or _tensor_check(den_t, probe_qq, d_probe, L)
-    den = _tensor_to_expr(den_t, gens) if den_ok else None
+    den = _tensor_rep(den_t) if den_ok else None
     nums = []
     retried_den = None
     for i, (num_t, n_probe) in enumerate(zip(num_ts, n_probes)):
         if den_ok and (reduced_ok
                        or _tensor_check(num_t, probe_qq, n_probe, L)):
-            nums.append(_tensor_to_expr(num_t, gens))
+            nums.append(_tensor_rep(num_t))
             continue
         # s-degree probe was unlucky (coefficient vanished at the probe
         # point): redo with exact QQ[s] determinants per grid point
@@ -1119,35 +1186,17 @@ def solve_tf_interp_batch(tasks, keep: list[str],
                 "multilinear self-check failed: degree bookkeeping bug — "
                 "please report (method='direct' will work)"
             )
-        nums.append(num_i)
-        retried_den = den_i
+        nums.append(_expr_rep(num_i, gens))
+        retried_den = _expr_rep(den_i, gens)
     if den is None:
         den = retried_den
-    if den == 0:
+    if not den:
         raise MnaError("singular MNA matrix: floating node or short loop?")
-
-    # map reciprocal interpolation variables back: u -> 1/R
-    back = {
-        iv: sp.Integer(1) / sys0.symbols[n]
-        for iv, n, r in zip(ivars, kept, recip)
-        if r
-    }
-    if back:
-        den = sp.together(den.xreplace(back))
-        nums = [sp.together(n_.xreplace(back)) for n_ in nums]
 
     _record_solve(backend=backend if not fell_back else "qq",
                   backend_requested=backend, fell_back=fell_back,
                   fallback_reason=fb_reason, reduced=reduced_ok,
-                  batch=len(tasks), grid_K=grid_K, L=L,
+                  batch=len(Aks), grid_K=grid_K, L=L,
                   n_dense_dets=n_dense,
                   wall_s=time.perf_counter() - t_solve0, **binfo)
-    out = []
-    for (system, _), num in zip(tasks, nums):
-        expr = num / den
-        if sp.count_ops(num) + sp.count_ops(den) <= _CANCEL_OPS_LIMIT:
-            expr = sp.cancel(expr)
-        out.append(TransferFunction(
-            expr=expr, values=dict(system.values),
-            symbols=dict(system.symbols)))
-    return out
+    return gens, den, nums

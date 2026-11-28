@@ -58,19 +58,13 @@ from .compensate import _margins_of
 
 
 def _probe_rows(system: MnaSystem, probe: str):
-    if probe not in system.branch_index:
-        raise MnaError(f"probe {probe!r} is not a voltage-defined branch")
-    ib = system.branch_index[probe]
-    ip = iq = None
-    for i in range(len(system.node_index)):
-        e = system.A[i, ib]
-        if e == 1:
-            ip = i
-        elif e == -1:
-            iq = i
-    if ip is None or iq is None:
-        raise MnaError(f"probe {probe!r}: could not identify both nodes")
-    return ip, iq, ib
+    """(ip, iq, ib) of one probe, by tianreads.probe_rows, which also
+    checks the probe's 0-V branch is closed: the blocks below read C on
+    row p, as the scalar kernel does."""
+    from .tianreads import probe_rows
+
+    r = probe_rows(system, probe)
+    return r.p, r.q, r.ib
 
 
 def _numeric_fn(system: MnaSystem, scale=None):
@@ -92,7 +86,9 @@ def _numeric_fn(system: MnaSystem, scale=None):
 
 
 def _blocks(M: np.ndarray, rows):
-    """The four 2x2 readout blocks at one complex frequency."""
+    """The four n x n readout blocks at one complex frequency: the
+    scalar reads of analysis.tianreads with every probe injected and
+    read, C on row p as there."""
     dim = M.shape[0]
     n = len(rows)
     Ab = np.empty((n, n), complex); Bb = np.empty((n, n), complex)
@@ -123,6 +119,8 @@ def loop_matrix_at(system: MnaSystem, probes, s_values, *, scale=None,
     for i, s in enumerate(s_values):
         M = np.asarray(fn(s), complex)
         Ab, Bb, Cb, Db = _blocks(M, rows)
+        # Eq. 30 over matrices: tianreads.combine with the products in
+        # matrix order, which reduces to it for one probe
         num = 2 * (Ab @ Db - Bb @ Cb) - Ab + Db
         den = 2 * (Bb @ Cb - Ab @ Db) + Ab - Db + eye
         out[i] = -num @ np.linalg.inv(den)

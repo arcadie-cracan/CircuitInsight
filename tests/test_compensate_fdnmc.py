@@ -23,9 +23,9 @@ import sympy as sp
 
 from circuitinsight.adapters.spectre import SpectreRun
 from circuitinsight.analysis.compensate import (
-    Candidate, LoopGainUpdater, MultiBranch, _margins_of, _numeric_A,
+    Candidate, LoopGainUpdater, MultiBranch, _margins_of,
     _pair_incidence, _scaled_roots, multi_locus, suggest_multi_compensation)
-from circuitinsight.engine.mna import S, _det, build_mna
+from circuitinsight.engine.mna import S, _det, build_mna, numeric_A
 
 FIX = Path(__file__).resolve().parent / "fixtures" / "spectre" / "fd"
 PROBE = "FDPRB.IPRB_DM"
@@ -99,7 +99,7 @@ def test_mirrored_pair_matches_single_ended_pair_via_loop_gain(stripped):
 
 def _direct_cap_roots(system, pairs, caps):
     """Natural frequencies (Hz) with plain caps stamped straight into A."""
-    A = _numeric_A(system).copy()
+    A = numeric_A(system).copy()
     for (na, nb), C in zip(pairs, caps):
         b = _pair_incidence(system, na, nb)
         bz = sp.Matrix([[sp.Integer(int(x))] for x in b])

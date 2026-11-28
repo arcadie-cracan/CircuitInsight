@@ -30,6 +30,8 @@ from itertools import combinations
 import numpy as np
 import sympy as sp
 
+from ..engine.mna import tf_free_symbols
+
 __all__ = ["leading_part", "Dominance", "find_dominance"]
 
 _CANCEL_OPS = 20000
@@ -45,8 +47,8 @@ def _symbols(tf, names) -> list[sp.Symbol]:
         sym = tf.symbols.get(n)
         if sym is None:
             sym = next((s for k, s in tf.symbols.items() if str(s) == n), None)
-        if sym is None or sym not in tf.expr.free_symbols:
-            have = sorted(str(s) for s in tf.expr.free_symbols - {tf.s})
+        if sym is None or sym not in tf_free_symbols(tf):
+            have = sorted(str(s) for s in tf_free_symbols(tf) - {tf.s})
             raise ValueError(f"{n!r} is not a symbol of this transfer function; it has: {', '.join(have) or 'none'}")
         out.append(sym)
     return out
@@ -185,7 +187,7 @@ def find_dominance(tf, *, candidates=None, mag_tol_db: float = 1.0,
     is none. `candidates` restricts the symbols tried."""
     subs = tf._subs_map()
     names = {str(v): k for k, v in tf.symbols.items()}
-    free = [x for x in tf.expr.free_symbols if x is not tf.s and x in subs]
+    free = [x for x in tf_free_symbols(tf) if x is not tf.s and x in subs]
     if candidates is not None:
         want = set(_symbols(tf, candidates))
         free = [x for x in free if x in want]

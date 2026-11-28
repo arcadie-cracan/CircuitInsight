@@ -49,3 +49,6 @@ paper/slides/*.vrb
 
 # paper PDFs kept next to their reproductions are not ours to distribute
 surveys/**/*.pdf
+
+# usability-study emulation runs (scripts/ux)
+ux_runs/

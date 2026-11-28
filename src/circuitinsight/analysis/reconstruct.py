@@ -1510,7 +1510,7 @@ def reconstruct(g, H, vals, stamps, target, *, two_pi: bool = True,
     """Read the expression for a root from its jet.
 
     `g`, `H` come from secondorder.loop_pole_jet or loop_pair_jets;
-    `vals` and `stamps` from marginledger._collect_stamps; `target` is
+    `vals` and `stamps` from stamps.collect_stamps; `target` is
     the value of the reconstructed quantity, used only to report the
     prefactor. `two_pi` says whether that quantity is a FREQUENCY, so
     the 2 pi belongs in the rendering -- a damping ratio is

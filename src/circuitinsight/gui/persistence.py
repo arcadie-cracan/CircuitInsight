@@ -280,6 +280,7 @@ class PersistenceMixin:
         sv = manifest.get("strategy")
         if sv and self.strategy_combo.findText(sv) >= 0:
             self.strategy_combo.setCurrentText(sv)
+            self._refresh_strategy_gate()   # Stability only on a loop gain
         for spin, key in ((self.mag_spin, "mag_db"),
                           (self.phase_spin, "phase_deg"),
                           (self.strat_pm_spin, "pm_deg"),
@@ -299,7 +300,8 @@ class PersistenceMixin:
             try:
                 ranking = self.controller.rank_symbols(
                     *self._io(), fmin=self.band_slider.values()[0],
-                    fmax=self.band_slider.values()[1])
+                    fmax=self.band_slider.values()[1],
+                    opened=self._opened())
                 self._fill_keep_table(ranking, checked=checked)
             except Exception as exc:
                 keep_ok = False

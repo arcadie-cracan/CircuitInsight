@@ -336,3 +336,195 @@ def test_loop_gain_forwards_progress_through_the_session(monkeypatch):
         cb = lambda d, t: None                       # noqa: E731
         c.loop_gain("IPRB0", keep=["I0.Cc"], progress=cb)
     assert seen["progress"] is cb
+
+
+# ----------------------------------------------- the linear Tian form
+MILLER_KEEP = ["gm_I0_MP1", "gds_I0_MP1", "gm_I0_MN2", "gds_I0_MN2",
+               "gds_I0_MP2", "gm_I0_MP2", "I0.Cc", "CL"]
+
+
+def _miller_system(zero_caps=False):
+    """The Miller stb bench's probe system: as it is, or, with
+    zero_caps, with every capacitance but the kept ones set to zero, as
+    the lowest-order solve does."""
+    import dataclasses
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        run = SpectreRun(FIXTURES / "tb_ota2s_stb.cin.json",
+                         FIXTURES / "psf_stb")
+        system = run.analyzer().system("IPRB0")
+    if zero_caps:
+        vals = {n: (0.0 if n.startswith(("cgs", "cgd", "cdb", "csb", "cgb"))
+                    else v) for n, v in system.values.items()}
+        system = dataclasses.replace(system, values=vals)
+    return system
+
+
+def _eq30_nested(system, probe, keep):
+    """Eq. 30 from the four Tian solves, as loop_gain spelled it before
+    the linear form: the reference."""
+    import dataclasses
+
+    import sympy as sp
+
+    from circuitinsight.analysis.loopgain import _probe_nodes
+    from circuitinsight.engine.mna import solve_tf
+
+    ib = system.branch_index[probe]
+    p, q = _probe_nodes(system, probe)
+    z_i = sp.zeros(system.A.rows, 1)
+    z_i[p, 0] = 1
+    sys_i = dataclasses.replace(system, z=z_i)
+    Bv = -solve_tf(system, ib, keep).expr
+    Dv = solve_tf(system, p, keep).expr
+    Ai = -solve_tf(sys_i, ib, keep).expr
+    Ci = solve_tf(sys_i, q, keep).expr
+    return -(2 * (Ai * Dv - Bv * Ci) - Ai + Dv) / \
+        (2 * (Bv * Ci - Ai * Dv) + Ai - Dv + 1)
+
+
+def _same_function(a, b):
+    import sympy as sp
+
+    syms = sorted(a.free_symbols | b.free_symbols, key=str)
+    for k in range(2):
+        point = {x: sp.Rational(3 * i + 2 + k, 5 + i)
+                 for i, x in enumerate(syms)}
+        if sp.simplify(a.xreplace(point) - b.xreplace(point)) != 0:
+            return False
+    return True
+
+
+@pytest.mark.parametrize("zero_caps", [False, True])
+def test_linear_tian_form_is_eq_30_cancelled(zero_caps):
+    """-N/(Dt - N) with N linear in two cofactors and one second-order
+    minor of A is the same function as Eq. 30 over the four solves, and
+    comes out cancelled, as integer polynomials that num_den reads
+    without together(). The four solves combined through their products
+    sent a folded cascode's lowest-order loop gain into a together()
+    that ran for hours, and a regulator's with ten kept symbols past the
+    memory a solve may use."""
+    import sympy as sp
+
+    from circuitinsight.analysis.loopgain import loop_gain
+    from circuitinsight.engine.mna import S, _poly_in
+
+    system = _miller_system(zero_caps)
+    T = loop_gain(system, "IPRB0", MILLER_KEEP).expr
+    n, d = sp.fraction(T)
+    assert _poly_in(n, S) is not None and _poly_in(d, S) is not None
+    assert sp.gcd(n, d).is_number
+    assert _same_function(T, _eq30_nested(system, "IPRB0", MILLER_KEEP))
+
+
+@pytest.mark.parametrize("probe", ["VP0", "VP1", "VP2"])
+@pytest.mark.parametrize("keep", [["Ro1", "Rc", "Gm2", "Cc1"], ["Rc"],
+                                  "all", []])
+def test_linear_tian_form_on_every_route(probe, keep):
+    """The planned expansion, the interpolation grid and the s-sweep
+    give the same T, on a nested-Miller amplifier whose kept
+    resistances are carried as conductances and turned back."""
+    from test_opened import nmc
+
+    from circuitinsight import Analyzer
+    from circuitinsight.analysis.loopgain import tian_linear
+    from circuitinsight.engine.mna import ALL, solve_det_ratio
+
+    keep = ALL if keep == "all" else keep
+    system = Analyzer.from_cin(nmc()).system(probe)
+    ref = _eq30_nested(system, probe, keep)
+    num, den = tian_linear(system, probe)
+    for method in ("direct", "interp", "auto"):
+        T = solve_det_ratio(system, num, den, keep, method=method)
+        assert _same_function(T, ref), method
+
+
+def test_det_ratio_past_its_memory_budget_is_an_error(monkeypatch):
+    from circuitinsight.analysis.loopgain import tian_linear
+    from circuitinsight.engine import interp, polydet
+    from circuitinsight.engine.mna import MnaError, solve_det_ratio
+
+    system = _miller_system()
+    num, den = tian_linear(system, "IPRB0")
+    seen = [0]
+
+    def growing():
+        seen[0] += 2 ** 30
+        return seen[0]
+
+    monkeypatch.setattr(polydet, "process_memory", growing)
+    monkeypatch.setattr(interp, "direct_memory_budget", lambda: 1)
+    monkeypatch.setattr(polydet, "MEM_CHECK_TERMS", 1)
+    with pytest.raises(MnaError, match="outgrew the memory"):
+        solve_det_ratio(system, num, den, MILLER_KEEP, method="direct")
+
+
+# --------------------------------------------------- stages and progress
+@pytest.mark.parametrize("which", ["elimination", "pursuit"])
+def test_pursuit_totals_grow_once_per_round(which):
+    """A pursuit reports its candidates against a total that changes only
+    when a round begins. done + the candidates left grew by one with
+    every evaluation, and the GUI logged each growth as a line of its own
+    (field report: "evaluating total 2698 -> 2699", hundreds deep). The
+    pursuit also names its stage for the progress bar."""
+    from circuitinsight.analysis.sensitivity import (_greedy_elimination,
+                                                     _greedy_pursuit)
+    from circuitinsight.phases import PRUNING, parse
+
+    react = ["c1", "c2", "c3", "c4"]
+    weight = {"c1": 1.0, "c2": 2.0, "c3": 4.0, "c4": 8.0}
+    contrib = {c: np.array([weight[c]]) for c in react}
+
+    def response(Q):
+        return Q
+
+    calls, notes = [], []
+    if which == "elimination":
+        def err(Q):                    # removing costs what it weighs
+            return float(15.0 - Q[0])
+        _greedy_elimination(response, err, contrib, react,
+                            np.array([15.0]), 3.5, "", notes.append,
+                            lambda d, t: calls.append((d, t)))
+    else:
+        def err(Q):                    # restoring helps what it weighs
+            return float(15.0 - Q[0])
+        _greedy_pursuit(response, err, contrib, react, np.array([0.0]),
+                        3.5, "", None, notes.append,
+                        lambda d, t: calls.append((d, t)))
+    assert parse(notes[0]) == PRUNING
+    totals = [t for _d, t in calls]
+    rounds = sum(1 for a, b in zip(totals, totals[1:]) if b != a) + 1
+    assert len(calls) > rounds > 1                # several units per round
+    assert all(d <= t for d, t in calls)
+    if which == "elimination":                    # one line, not one each
+        summary = [n for n in notes if "removed" in n]
+        assert len(summary) == 1
+        assert summary[0].startswith("2 reactance(s) removed, 2 stay")
+
+
+def test_lowest_order_loop_gain_names_its_stages_in_order():
+    """Pruning, solving, combining, simplifying, the stability
+    conditions: the stages the progress bar shows for a lowest-order
+    loop gain, in the order they run. The last has its own name: the
+    Hurwitz determinants once ran for minutes under "combining"."""
+    from circuitinsight.phases import (COMBINING, PRUNING, SIMPLIFYING,
+                                       SOLVING, STABILITY, parse)
+    from circuitinsight.session import SessionController
+
+    stages = []
+
+    def note(m):
+        s = parse(m)
+        if s is not None and (not stages or stages[-1] != s):
+            stages.append(s)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(FIXTURES / "tb_ota2s_stb.cin.json",
+                                   FIXTURES / "psf_stb")
+        c.loop_gain("IPRB0", keep=["gm_I0_MP2", "I0.Cc"], form="lowest",
+                    strategy="plain",
+                    strategy_opts={"gain_db": 1.0, "phase_deg": 10.0},
+                    band_fmin=1.0, band_fmax=1e6, note=note)
+    assert stages == [PRUNING, SOLVING, COMBINING, SIMPLIFYING, STABILITY]

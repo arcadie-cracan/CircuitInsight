@@ -34,6 +34,14 @@ import numpy as np
 from ..units import db, eng, eps_to_db_deg, from_db
 
 
+def _kept_names(red) -> list:
+    """The reactances a reduced model keeps: the ticked ones, then the
+    pursuit's own picks (ReactanceReduction.kept), or the picks alone
+    for a reduction that predates the ticked ones."""
+    k = getattr(red, "kept", None)
+    return list(red.selected) if k is None else list(k)
+
+
 def _finite(sig, Hr, positive: bool = True):
     ok = sig & np.isfinite(Hr)
     if positive:
@@ -121,10 +129,15 @@ class BandCriterion:
 
     # shared fragments ----------------------------------------------
     def _names(self, red) -> str:
-        n = len(red.selected)
-        return f" [{', '.join(red.selected)}]" if 0 < n <= 3 else ""
+        n = len(_kept_names(red))
+        return f" [{', '.join(_kept_names(red))}]" if 0 < n <= 3 else ""
 
     def _kept(self, red) -> str:
+        ticked = list(getattr(red, "ticked", None) or ())
+        if ticked:
+            chosen = [n for n in red.selected if n not in ticked]
+            return (f"kept reactances: ticked {', '.join(ticked)}; "
+                    f"chosen {', '.join(chosen) or '(none needed)'}")
         return (f"kept reactances: "
                 f"{', '.join(red.selected) or '(none needed)'}")
 
@@ -133,12 +146,13 @@ class BandCriterion:
         before the tolerance."""
         if red.met:
             return " (details in Summary)", []
-        return (f" — TOLERANCE NOT MET at the order cap: best score "
-                f"{band_err:.2g}× the budget; narrow the band, relax "
-                f"the tolerance or raise the cap (details in Summary)",
-                [f"the order cap ({self.cap}) keeps the model readable "
-                 f"— the response genuinely carries more structure in "
-                 f"this band than the cap admits"])
+        return (f" — ALLOWED ERROR NOT MET at the reactance limit: "
+                f"best {band_err:.2g}× the allowed error; narrow the "
+                f"band, allow more error or raise the limit (details in "
+                f"Summary)",
+                [f"the reactance limit ({self.cap}) keeps the model "
+                 f"readable — the response carries more structure in "
+                 f"this band than the limit admits"])
 
 
 @dataclass
@@ -224,10 +238,11 @@ class LegacyCriterion(BandCriterion):
                    if red.floor_is_abs else
                    f"|H| is within {red.floor_db:g} dB of peak")
             span = (f"{eng(red.sig_lo, 'Hz')}-{eng(red.sig_hi, 'Hz')}"
-                    f" — the part of the band where {how}; lower the "
-                    f"enforcement floor to cover more")
-        return (f"reduced to {len(red.selected)} reactance(s) "
-                f"[{', '.join(red.selected)}] -- {band_err:.3f} dB vs "
+                    f" — the part of the band where {how}; the error "
+                    f"is not checked where |H| is lower (floor_db sets "
+                    f"this)")
+        return (f"reduced to {len(_kept_names(red))} reactance(s) "
+                f"[{', '.join(_kept_names(red))}] -- {band_err:.3f} dB vs "
                 f"the full model over {span}")
 
     def details(self, red, band_err, fmin, fmax) -> list[str]:
@@ -279,11 +294,11 @@ class AnchoredCriterion(BandCriterion):
                 eps_to_db_deg(band_err)[0])
 
     def headline(self, red, band_err, fmin, fmax, tol_db=0.0):
-        head = (f"reduced to {len(red.selected)} reactance(s)"
+        head = (f"reduced to {len(_kept_names(red))} reactance(s)"
                 f"{self._names(red)} — within {band_err:.1%} over "
                 f"{eng(fmin, 'Hz')}–{eng(fmax, 'Hz')}")
         if band_err > self.eps:
-            head += (f" — BUDGET NOT MET (asked {self.eps:.0%}): "
+            head += (f" — ALLOWED ERROR NOT MET (asked {self.eps:.0%}): "
                      f"narrow the band or raise the tolerance"
                      f" (details in Summary)")
         else:
@@ -345,7 +360,7 @@ class PlainCriterion(BandCriterion):
         return float(band_err), "x budget", band_err * self.gain_db
 
     def headline(self, red, band_err, fmin, fmax, tol_db=0.0):
-        head = (f"reduced to {len(red.selected)} reactance(s)"
+        head = (f"reduced to {len(_kept_names(red))} reactance(s)"
                 f"{self._names(red)} — "
                 f"within ±{band_err * self.gain_db:.2g} dB / "
                 f"±{band_err * self.phase_deg:.2g}° over "
@@ -448,7 +463,7 @@ class StabilityCriterion(BandCriterion):
         return bits
 
     def headline(self, red, band_err, fmin, fmax, tol_db=0.0):
-        head = (f"reduced to {len(red.selected)} reactance(s)"
+        head = (f"reduced to {len(_kept_names(red))} reactance(s)"
                 f"{self._names(red)} — "
                 + ", ".join(self._margin_bits(red)))
         tail, _ = self._cap_miss(red, band_err)
@@ -494,7 +509,7 @@ class RejectionCriterion(BandCriterion):
         return float(band_err), "x budget", band_err * self.rej_db
 
     def headline(self, red, band_err, fmin, fmax, tol_db=0.0):
-        head = (f"reduced to {len(red.selected)} reactance(s)"
+        head = (f"reduced to {len(_kept_names(red))} reactance(s)"
                 f"{self._names(red)} — "
                 f"tracks within {band_err * self.rej_db:.2g} dB over "
                 f"{eng(fmin, 'Hz')}–{eng(fmax, 'Hz')}")

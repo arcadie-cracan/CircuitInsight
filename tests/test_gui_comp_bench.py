@@ -59,20 +59,24 @@ def test_target_spin_follows_the_goal(qapp, tmp_path):
     try:
         # isHidden() is the explicit hide state the goal handler sets;
         # isVisibleTo() would also depend on which tab is current
-        w.goal_combo.setCurrentText("pm")
+        # plain labels on screen, the search's names underneath
+        assert [w.goal_combo.itemText(i) for i in range(3)] == [
+            "flat closed loop", "phase margin", "sensitivity"]
+        # the PM floor has its own row whatever the goal
+        w.set_goal("pm")
         assert not w.comp_pm_spin.isHidden()
         assert w.ms_spin.isHidden() and w.flat_spin.isHidden()
-        w.goal_combo.setCurrentText("spec")
+        w.set_goal("spec")
         assert not w.ms_spin.isHidden()
-        assert w.comp_pm_spin.isHidden() and w.flat_spin.isHidden()
-        w.goal_combo.setCurrentText("mfm")
+        assert not w.comp_pm_spin.isHidden() and w.flat_spin.isHidden()
+        w.set_goal("mfm")
         assert not w.flat_spin.isHidden()
-        assert w.comp_pm_spin.isHidden() and w.ms_spin.isHidden()
+        assert not w.comp_pm_spin.isHidden() and w.ms_spin.isHidden()
         # only the active target reaches the search
-        w.goal_combo.setCurrentText("spec")
+        w.set_goal("spec")
         w.ms_spin.setValue(1.25)
         assert w._comp_kw() == {"goal": "spec", "ms_target": 1.25}
-        w.goal_combo.setCurrentText("mfm")
+        w.set_goal("mfm")
         w.flat_spin.setValue(0.5)
         assert w._comp_kw() == {"goal": "mfm", "flat_tol_db": 0.5}
         # a single-psf session offers no worst-corner sizing
@@ -310,3 +314,61 @@ def test_search_narrates_through_the_log(qapp, tmp_path):
         assert "screen done" in text
     finally:
         w.close()
+
+
+def test_apply_confirms_the_preview_and_revert_restores(qapp, tmp_path):
+    """Apply makes the selected suggestion part of the working circuit and
+    confirms its previewed margin with a loop-gain solve on it; the
+    replaced Cc and Rz are gone until Revert. A new search clears the
+    previous preview."""
+    w = _win(tmp_path, FIX / "miller" / "tb_ota2s_stb.cin.json",
+             FIX / "miller" / "psf_stb")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            base = w.controller.loop_gain("IPRB0").pm_deg
+            w.set_goal("pm")
+            w.comp_pm_spin.setValue(70.0)
+            res = w.suggest_sync("IPRB0", goal="pm", pm_target=70.0,
+                                 exclude=("I0.Cc", "I0.Rz"))
+        assert not w.comp_apply_btn.isEnabled()      # nothing selected yet
+        assert "preview PM" not in w._comp_hint.text()
+        # the reserve over the floor is in the PM cell; a thin one is said
+        reserve = res[0].pm_deg - 70.0
+        assert w.comp_tbl.item(0, 6).text().endswith(f"({reserve:+.1f})")
+        if reserve < 1.0:
+            assert "raise the floor" in w._comp_hint.text()
+        # the PM goal measures no peak, and no operating-point set is open
+        assert w.comp_tbl.isColumnHidden(7)
+        assert "operating-point set" in w._comp_hint.text()
+        w.comp_tbl.selectRow(0)
+        qapp.processEvents()
+        assert w.comp_apply_btn.isEnabled()
+        preview = w._comp_preview_pm
+        assert preview == pytest.approx(res[0].pm_deg, abs=0.05)
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            r = w.apply_comp_sync(0)
+        assert r.pm_deg == pytest.approx(preview, abs=0.1)
+        assert r.pm_deg >= 70.0
+        summ = w.controller.compensation_summary()
+        assert summ["removed"] == ["I0.Cc", "I0.Rz"]
+        assert len(summ["branches"]) == 1 and summ["pm_deg"] == r.pm_deg
+        assert w.comp_revert_btn.isEnabled()
+        assert "compensation applied" in w.statusBar().currentMessage()
+        # the compensated circuit is the working one for later analyses
+        prims = {p.inst for p in w.controller._analyzer_ready().primitives}
+        assert "I0.Cc" not in prims and "Ccomp1" in prims
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            w.revert_comp()
+        assert w.controller.compensation_summary() is None
+        assert not w.comp_revert_btn.isEnabled()
+        assert w.result.pm_deg == pytest.approx(base, abs=1e-6)
+        prims = {p.inst for p in w.controller._analyzer_ready().primitives}
+        assert "I0.Cc" in prims and "Ccomp1" not in prims
+    finally:
+        w.close()
+        type(w).settings_path = None

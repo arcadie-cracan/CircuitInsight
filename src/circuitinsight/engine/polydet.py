@@ -22,6 +22,7 @@ sympy's PolyRing over QQ otherwise; both are exact.
 """
 from __future__ import annotations
 
+import struct
 import time
 
 import sympy as sp
@@ -197,6 +198,10 @@ def _coprime(f, g) -> bool:
 
 
 # ------------------------------------------------------------------ rings
+#: bytes per exponent -> struct code, for reading packed monomials
+_EXPONENT_CODE = {1: "B", 2: "H", 4: "I", 8: "Q"}
+
+
 class _FlintRing:
     """fmpq_mpoly: sparse multivariate polynomials over QQ in C."""
 
@@ -208,15 +213,50 @@ class _FlintRing:
         # here and _make_ring takes the sympy ring instead
         self.ctx = flint.fmpq_mpoly_ctx.get(tuple(names), "lex")
         self.zero = self.ctx.from_dict({})
+        self._line = flint.fmpq_mpoly_ctx.get(("t",), "lex")
+        self._packings = {}                      # bytes per exponent
 
     def from_terms(self, terms):
         return self.ctx.from_dict(
             {m: self._fmpq(int(c.p), int(c.q)) for m, c in terms})
 
-    @staticmethod
-    def terms(p):
-        return [(m, sp.Rational(int(c.p), int(c.q)))
-                for m, c in p.to_dict().items()]
+    def _packing(self, width: int):
+        """x_i -> t^(B^(n-1-i)), B = 256^width, and the struct that reads
+        the base-B digits of an exponent of t."""
+        got = self._packings.get(width)
+        if got is None:
+            n = self.ctx.nvars()
+            base = 256 ** width
+            line = self._line
+            got = self._packings[width] = (
+                [line.from_dict({(base ** (n - 1 - i),): 1})
+                 for i in range(n)],
+                struct.Struct(f">{n}{_EXPONENT_CODE[width]}"))
+        return got
+
+    def terms(self, p):
+        """p as [(exponents, Rational)], the exponents plain integers.
+
+        to_dict hands every exponent over as its own fmpz object: on a
+        53-generator ring 12 us and 2 kB per term, the peak memory of a
+        large solve. Sending each generator to a power of one variable,
+        with a base above every degree, packs a monomial into a single
+        exponent whose digits are the original ones, so one big integer
+        crosses into Python per term and struct splits it."""
+        if not p:
+            return []
+        top = max(int(d) for d in p.degrees())
+        width = next(w for w in _EXPONENT_CODE if top < 256 ** w)
+        images, layout = self._packing(width)
+        packed = p.compose(*images, ctx=self._line)
+        unpack, size = layout.unpack, layout.size
+        one, minus_one = self._fmpq(1), self._fmpq(-1)
+        rational = sp.Rational
+        return [(unpack(int(m[0]).to_bytes(size, "big")),
+                 sp.S.One if c == one else
+                 sp.S.NegativeOne if c == minus_one else
+                 rational(int(c.p), int(c.q)))
+                for m, c in zip(packed.monoms(), packed.coeffs())]
 
     @staticmethod
     def gcd(a, b):
@@ -267,6 +307,267 @@ def _make_ring(names: list[str]):
         return _FlintRing(names)
     except Exception:                             # noqa: BLE001
         return _SympyRing(names)                  # flint absent or < 0.7
+
+
+# --------------------------------------------------------- back to sympy
+#: stands for "a product" among the objects terms_to_sympy ranks: compare
+#: puts every Mul on the same side of an object of another class
+_MUL_MARK = sp.Mul(2, sp.Symbol("x"))
+
+
+def unflip_terms(flip, *term_lists):
+    """G = 1/R back to R in term lists over one set of generators: every
+    list is multiplied through by R^m, m the largest degree in G among
+    them, which turns exponent e into m - e. `flip` lists the positions
+    that stand for a conductance."""
+    if not flip:
+        return list(term_lists)
+    tops = [(i, max((mm[i] for t in term_lists for mm, _ in t), default=0))
+            for i in flip]
+
+    def back(mm):
+        out = list(mm)
+        for i, top in tops:
+            out[i] = top - out[i]
+        return tuple(out)
+
+    return [[(back(mm), c) for mm, c in t] for t in term_lists]
+
+
+def linear_ratio(ring, values: dict, num, den):
+    """(N, D) as ring polynomials, each an integer combination
+    [(coefficient, key), ...] of the polynomials in `values`; None when D
+    is zero. Sums and integer multiples only: no product of two
+    polynomials is formed."""
+    def comb(spec):
+        out = ring.zero
+        for c, key in spec:
+            v = values[key]
+            if c and v:
+                out = out + v * int(c)
+        return out
+
+    d = comb(den)
+    if not d:
+        return None
+    return comb(num), d
+
+
+def cancelled_terms(ring, n, d):
+    """n/d, d a nonzero ring polynomial, reduced by one gcd: the two term
+    lists, numerator first."""
+    if not n:
+        return [], ring.terms(d)
+    g = ring.gcd(n, d)                       # monic over QQ
+    return ring.terms(ring.exquo(n, g)), ring.terms(ring.exquo(d, g))
+
+
+def pair_scale(tn, td) -> sp.Rational:
+    """The factor scaled_pair multiplies both term lists by."""
+    coeffs = {c for _, c in tn} | {c for _, c in td}
+    scale = sp.Rational(sp.ilcm(1, *[c.q for c in coeffs]),
+                        sp.igcd(0, *[c.p for c in coeffs]))
+    return -scale if max(td)[1] < 0 else scale
+
+
+def scaled_pair(tn, td, scale=None):
+    """Two term lists [(monomial, Rational)] of a numerator and a
+    denominator, scaled together to coprime integers with a positive
+    leading denominator term: the form sympy's cancel returns. A fully
+    symbolic answer holds a handful of distinct coefficients and most
+    often needs no scaling at all. `scale`, when given, is
+    pair_scale(tn, td)."""
+    if scale is None:
+        scale = pair_scale(tn, td)
+    if scale == 1:
+        return tn, td
+    coeffs = {c for _, c in tn} | {c for _, c in td}
+    scaled = {c: c * scale for c in coeffs}
+    return ([(mm, scaled[c]) for mm, c in tn],
+            [(mm, scaled[c]) for mm, c in td])
+
+
+class RingForm:
+    """The ring polynomials a direct solve's N/D was built from, kept so
+    that the numeric readers need not parse the sympy expression.
+
+    num, den  coprime fmpq_mpoly polynomials over the job's generators,
+              each resistance carried as its conductance G = 1/R
+    gens      the sympy symbol of each generator (R itself for a flipped
+              one)
+    flip      the positions that stand for a conductance
+    scale     the factor scaled_pair applied
+
+    The sympy pair is scale * R^m * (num, den)(G = 1/R), m per flipped
+    generator its largest degree in num and den (unflip_terms). `expr`
+    is the sympy N/D the form belongs to: TransferFunction serves its
+    reads from the form only while its expression is that object.
+
+    Reading the 129 362 terms of the Miller fixture's answer through
+    sympy (num_den, then the coefficients with the values in) took
+    40 s; FLINT's subs gives the same exact coefficients in about 1 s.
+    """
+
+    __slots__ = ("num", "den", "gens", "flip", "scale", "expr")
+
+    def __init__(self, num, den, gens, flip, scale, expr=None):
+        self.num, self.den = num, den
+        self.gens, self.flip = list(gens), tuple(flip)
+        self.scale, self.expr = scale, expr
+
+    def n_terms(self) -> int:
+        """Terms of the expanded numerator and denominator."""
+        return len(self.num) + len(self.den)
+
+    def tops(self) -> list[int]:
+        """Per generator, its largest degree in num and den."""
+        return [max(int(a), int(b)) for a, b in
+                zip(self.num.degrees(), self.den.degrees())]
+
+    def free_symbols(self) -> set:
+        """The symbols of the sympy N/D: a generator with a positive
+        degree. A flipped one appears there too, since a coprime pair
+        cannot hold the same power of it in every term."""
+        return {g for g, top in zip(self.gens, self.tops()) if top > 0}
+
+    def coeffs(self, s, values: dict):
+        """(num, den) coefficient lists in s, highest power first, as
+        sympy Rationals: the sympy pair with `values` ({symbol: Rational})
+        substituted, padded to the symbolic degree in s as Poly.
+        all_coeffs pads it. None when a generator other than s with a
+        positive degree has no value; NotImplemented for a resistance
+        valued 0, which has no conductance to put in."""
+        import flint
+
+        tops = self.tops()
+        si = self.gens.index(s) if s in self.gens else None
+        names = self.num.context().names()
+        sub, factor = {}, flint.fmpq(int(self.scale.p), int(self.scale.q))
+        for i, (g, top) in enumerate(zip(self.gens, tops)):
+            if i == si or top == 0:
+                continue
+            v = values.get(g)
+            if v is None:
+                return None
+            v = flint.fmpq(int(v.p), int(v.q))
+            if i in self.flip:
+                if not v:                       # R = 0: no conductance
+                    return NotImplemented
+                factor *= v ** top
+                v = 1 / v
+            sub[names[i]] = v
+
+        def read(p):
+            deg = 0 if si is None else int(p.degrees()[si])
+            out = [flint.fmpq(0)] * (deg + 1)
+            q = p.subs(sub) if sub else p
+            for mm, c in zip(q.monoms(), q.coeffs()):
+                out[deg - (0 if si is None else mm[si])] = c * factor
+            return [sp.Rational(int(c.p), int(c.q)) for c in out]
+
+        return read(self.num), read(self.den)
+
+
+def terms_to_sympy(terms, gens, powers=None, check=None):
+    """A term list [(monomial, coefficient)] over `gens` as an expanded
+    sympy expression; returns (expression, number of factors built).
+
+    The hand-over is where a direct solve spends its time: two orders of
+    magnitude more per term than the ring arithmetic. Add(*[c * Mul(*f)])
+    sends every term through sympy's flatten, which gathers powers and
+    coefficients that the ring already guarantees are gathered: the
+    monomials are distinct and each generator appears once. So the
+    canonical objects are built directly, and come out equal to the
+    flattened ones, hash included (tests/test_polydet.py holds the two
+    equal).
+
+    Canonical order is Basic.compare: the class first, then the number
+    of arguments, then the arguments one by one. One compare per pair of
+    factors and of terms was the larger part of the hand-over, and the
+    terms are made of few distinct objects, so those are ranked once,
+    with compare itself. A term is then a tuple of small integers: its
+    rank alone for a bare factor, otherwise (rank of Mul, number of
+    arguments, rank of each argument). Python orders these tuples as
+    compare orders the terms, and they say what to build each term from.
+
+    `powers` caches gens[i] ** e across calls; `check()` runs every 4096
+    terms (the memory budget)."""
+    try:
+        from sympy.core.basic import _args_sortkey
+    except ImportError:                           # pragma: no cover
+        return _flatten(terms, gens), 0
+    if not all(g.is_Symbol for g in gens):
+        # a generator that is a power or a product has to be gathered
+        # with the others, which only flatten does
+        return _flatten(terms, gens), 0
+    if powers is None:
+        powers = {}
+
+    # the distinct objects: the powers that occur and the coefficients
+    slots = [(i, e)
+             for i, column in enumerate(zip(*[m for m, _ in terms]))
+             for e in set(column) if e]
+    for slot in slots:
+        if slot not in powers:
+            powers[slot] = gens[slot[0]] ** slot[1]
+    coefficients = list({c for _, c in terms} - {sp.S.One})
+    objects = [_MUL_MARK, *(powers[slot] for slot in slots), *coefficients]
+    order = sorted(range(len(objects)),
+                   key=lambda k: _args_sortkey(objects[k]))
+    rank = [0] * len(objects)
+    for r, k in enumerate(order):
+        rank[k] = r
+    ranked = [objects[k] for k in order]
+    product = rank[0]
+    of_power = [{} for _ in gens]
+    for k, (i, e) in enumerate(slots, 1):
+        of_power[i][e] = rank[k]
+    of_coefficient = {c: rank[k]
+                      for k, c in enumerate(coefficients, 1 + len(slots))}
+
+    keys, const, factors = [], None, 0
+    for n, (m, c) in enumerate(terms):
+        if check is not None and not n & 0xFFF:
+            check()
+        f = [of_power[i][e] for i, e in enumerate(m) if e]
+        size = len(f)
+        factors += size
+        if not size:
+            const = c
+            continue
+        if size > 1:
+            f.sort()
+        r = of_coefficient.get(c)
+        if r is not None:
+            keys.append((product, size + 1, r, *f))
+        elif size > 1:
+            keys.append((product, size, *f))
+        else:
+            keys.append((f[0],))
+    keys.sort()
+
+    # each term takes the place of its key, which is freed at once
+    pick = ranked.__getitem__
+    for n, key in enumerate(keys):
+        if check is not None and not n & 0xFFF:
+            check()
+        keys[n] = (ranked[key[0]] if len(key) == 1 else
+                   sp.Mul._from_args(tuple(map(pick, key[2:])),
+                                     is_commutative=True))
+    if const is not None:
+        keys.insert(0, const)
+    if not keys:
+        return sp.Integer(0), factors
+    if len(keys) == 1:
+        return keys[0], factors
+    return sp.Add._from_args(tuple(keys), is_commutative=True), factors
+
+
+def _flatten(terms, gens):
+    """The same expression through sympy's constructors: the reference
+    terms_to_sympy is held to."""
+    return sp.Add(*[c * sp.Mul(*[g ** e for g, e in zip(gens, m) if e])
+                    for m, c in terms])
 
 
 # ------------------------------------------------------------- conversion
@@ -486,6 +787,13 @@ class _Minors:
             self.tick(len(self.memo), len(self.plan))
         return total
 
+    def release(self) -> None:
+        """Forget the computed minors; the plan stays, and a later
+        request computes them again."""
+        self.memo.clear()
+        self.held = 0
+        self._next_check = MEM_CHECK_TERMS
+
     def begin(self) -> None:
         """Take the reading the memory budget is measured from. Without
         a budget, or where the process's memory cannot be read, nothing
@@ -547,7 +855,8 @@ class CramerJob:
     """
 
     def __init__(self, A: sp.Matrix, rhs: list = (), outputs: list = (),
-                 reciprocal: tuple = (), max_minors: int | None = None):
+                 reciprocal: tuple = (), max_minors: int | None = None,
+                 unit_columns: list = ()):
         n = A.rows
         if n != A.cols:
             raise PolyDetUnsupported("matrix is not square")
@@ -573,6 +882,14 @@ class CramerJob:
             for _, _, key, _ in task:
                 self.minors.reserve(*key)
             self.cofactors.append(task)
+        #: per unit_columns entry: the minor and its sign, or None for a
+        #: determinant that is zero by its pattern
+        self.unit = {}
+        for reps in unit_columns:
+            hit = self._unit_minor(tuple(reps))
+            if hit is not None:
+                self.minors.reserve(*hit[0])
+            self.unit[tuple(reps)] = hit
         #: what the job measured about itself, the raw material of the
         #: direct-path time model (analysis.estimate): the sizes that
         #: drive each phase and the seconds each phase took. solve()
@@ -586,6 +903,9 @@ class CramerJob:
         }
         self._factors = 0
         self._powers: dict = {}                  # (generator, exponent)
+        #: per task of the last solve(): its RingForm, None for a zero
+        #: answer or on the sympy ring
+        self.forms: list = []
 
     @property
     def mem_budget(self) -> int | None:
@@ -628,75 +948,47 @@ class CramerJob:
         return den
 
     def _to_sympy(self, terms):
-        """A term list as an expanded sympy expression.
-
-        The hand-over is where a direct solve spends its time: two
-        orders of magnitude more per term than the ring arithmetic.
-        Add(*[c * Mul(*factors)]) sends every term through sympy's
-        flatten, which gathers powers and coefficients that the ring
-        already guarantees are gathered: the monomials are distinct and
-        each generator appears once. So the canonical objects are built
-        directly -- factors in sympy's own order with the coefficient
-        first, terms in sympy's own order with the constant first --
-        and come out equal to the flattened ones, hash included, in a
-        fifth of the time (tests/test_polydet.py holds the two equal)."""
-        try:
-            from sympy.core.add import _addsort
-            from sympy.core.mul import _mulsort
-        except ImportError:                       # pragma: no cover
-            return self._to_sympy_flatten(terms)
-        gens, powers = self.gens, self._powers
-        out, const = [], None
+        """A term list as an expanded sympy expression (terms_to_sympy)."""
         # the sympy objects weigh more than the polynomials they come
         # from: the memory budget covers them too
         check = (self.minors.check_memory
                  if self.minors._mem0 is not None else None)
-        for n, (m, c) in enumerate(terms):
-            if check is not None and not n & 0xFFF:
-                check()
-            f = []
-            for i, e in enumerate(m):
-                if e:
-                    pw = powers.get((i, e))
-                    if pw is None:
-                        pw = powers[(i, e)] = gens[i] ** e
-                    f.append(pw)
-            self._factors += len(f)
-            if not f:
-                const = c
-                continue
-            if len(f) > 1:
-                _mulsort(f)
-            if c != 1:
-                f.insert(0, c)
-            out.append(f[0] if len(f) == 1
-                       else sp.Mul._from_args(tuple(f), is_commutative=True))
-        _addsort(out)
-        if const is not None:
-            out.insert(0, const)
-        if not out:
-            return sp.Integer(0)
-        if len(out) == 1:
-            return out[0]
-        return sp.Add._from_args(tuple(out), is_commutative=True)
+        expr, factors = terms_to_sympy(terms, self.gens, self._powers, check)
+        self._factors += factors
+        return expr
 
     def _to_sympy_flatten(self, terms):
         """The same expression through sympy's constructors: the
         reference _to_sympy is held to."""
-        gens = self.gens
-        return sp.Add(*[c * sp.Mul(*[g ** e for g, e in zip(gens, m) if e])
-                        for m, c in terms])
+        return _flatten(terms, self.gens)
 
     def _unflip(self, *term_lists):
         """G = 1/R back to R: multiply every list through by R^m, m the
         largest degree in G among them, which turns exponent e into
         m - e."""
-        out = [list(t) for t in term_lists]
-        for i in self.flip:
-            m = max((mm[i] for t in out for mm, _ in t), default=0)
-            out = [[(mm[:i] + (m - mm[i],) + mm[i + 1:], c) for mm, c in t]
-                   for t in out]
-        return out
+        return unflip_terms(self.flip, *term_lists)
+
+    def _unit_minor(self, reps: tuple):
+        """((rows, cols), parity) of det(A with column c replaced by the
+        unit vector e_r for each (c, r) in reps): a Laplace expansion
+        along each replaced column, which holds a single 1, leaves one
+        minor of A and a sign. None when the determinant is zero by its
+        pattern (two replaced columns on one row)."""
+        rows = cols = self.full
+        parity = 0
+        if len({c for c, _r in reps}) != len(reps):
+            raise ValueError(f"a column is replaced twice: {reps}")
+        for c, r in reps:
+            if not rows >> r & 1:
+                return None
+            parity += ((rows & ((1 << r) - 1)).bit_count()
+                       + (cols & ((1 << c) - 1)).bit_count())
+            rows ^= 1 << r
+            cols ^= 1 << c
+        return (rows, cols), parity
+
+    def _one(self):
+        return self.ring.from_terms([((0,) * len(self.gens), sp.Integer(1))])
 
     def det(self) -> sp.Expr:
         """The determinant as an expanded sympy polynomial, multiplied
@@ -705,19 +997,20 @@ class CramerJob:
         (terms,) = self._unflip(self.ring.terms(self._den()))
         return self._to_sympy(terms)
 
+    def _scaled(self, tn, td):
+        """(tn, td, scale): two coprime term lists over the ring with
+        the resistances restored and the coefficients scaled to coprime
+        integers -- the form sympy's cancel returned -- with a positive
+        leading denominator; scale is the factor applied."""
+        tn, td = self._unflip(tn, td)
+        scale = pair_scale(tn, td)
+        return (*scaled_pair(tn, td, scale), scale)
+
     def _pair(self, tn, td):
         """Two term lists over the ring, already coprime, as a sympy
-        (numerator, denominator): resistances restored, coefficients
-        scaled to coprime integers -- the form sympy's cancel returned
-        -- with a positive leading denominator."""
-        tn, td = self._unflip(tn, td)
-        coeffs = [c for _, c in tn + td]
-        scale = sp.Rational(sp.ilcm(1, *[c.q for c in coeffs]),
-                            sp.igcd(0, *[c.p for c in coeffs]))
-        if max(td)[1] < 0:
-            scale = -scale
-        return (self._to_sympy([(mm, c * scale) for mm, c in tn]),
-                self._to_sympy([(mm, c * scale) for mm, c in td]))
+        (numerator, denominator) in the form _scaled gives."""
+        tn, td, _ = self._scaled(tn, td)
+        return self._to_sympy(tn), self._to_sympy(td)
 
     def _cancelled(self, num, den):
         """num/den, both nonzero ring polynomials, as a sympy pair."""
@@ -729,7 +1022,8 @@ class CramerJob:
     def solve(self, progress=None):
         """(pairs, den_is_zero): one sympy (numerator, denominator) per
         task, cancelled against each other, both expanded polynomials
-        with coprime integer coefficients.
+        with coprime integer coefficients. The ring polynomials behind
+        each pair are left in self.forms (RingForm).
 
         `progress(done, total)` is called as the minors are computed,
         total being the plan's minor count, and once more with
@@ -752,12 +1046,31 @@ class CramerJob:
                 reduced.append(None)
             else:
                 g = ring.gcd(num, den)           # monic over QQ
-                reduced.append((ring.terms(ring.exquo(num, g)),
-                                ring.terms(ring.exquo(den, g))))
+                reduced.append((ring.exquo(num, g), ring.exquo(den, g)))
+        # the answer is in hand: the minors would only stand beside its
+        # terms and sympy objects, at the memory peak of the solve
+        den = num = g = None
+        self.minors.release()
+        polys = reduced
+        reduced = [r and (ring.terms(r[0]), ring.terms(r[1]))
+                   for r in reduced]
         t1 = time.perf_counter()
         self._factors = 0
-        pairs = [(sp.Integer(0), sp.Integer(1)) if r is None
-                 else self._pair(*r) for r in reduced]
+        # the ring pairs stay beside their sympy pairs (self.forms): a
+        # few bytes a term in C, against the sympy objects' hundreds
+        keep = isinstance(ring, _FlintRing)
+        pairs, self.forms = [], []
+        for p, r in zip(polys, reduced):
+            if r is None:
+                pairs.append((sp.Integer(0), sp.Integer(1)))
+                self.forms.append(None)
+                continue
+            tn, td, scale = self._scaled(*r)     # _pair, keeping the scale
+            pairs.append((self._to_sympy(tn), self._to_sympy(td)))
+            tn = td = None
+            self.forms.append(RingForm(p[0], p[1], self.gens, self.flip,
+                                       scale) if keep else None)
+        polys = None
         n_terms = sum(len(r[0]) + len(r[1]) for r in reduced if r)
         self.stats.update(
             t_ring=t1 - t0, t_sympy=time.perf_counter() - t1,
@@ -766,6 +1079,57 @@ class CramerJob:
         if progress is not None:
             progress(max(self.n_minors, 1), max(self.n_minors, 1))
         return pairs, False
+
+    def combination(self, num, den, progress=None, combining=None):
+        """(pair, singular) for N/D, each an integer combination
+        [(coefficient, reps), ...] of determinants of A with columns
+        replaced by unit vectors, every reps one of the job's
+        unit_columns (() is A itself). pair is the sympy (numerator,
+        denominator), cancelled by one gcd, both expanded polynomials
+        with coprime integer coefficients; singular is True when det A
+        is zero, and the pair is then None. A zero D raises ValueError.
+
+        The minors share the memo of one expansion, so a cofactor or a
+        second-order minor costs the few minors det A did not already
+        visit. `progress` as for solve(); `combining()`, when given,
+        is called once the determinants are in, before the gcd."""
+        ring = self.ring
+        self.minors.tick = progress
+        t0 = time.perf_counter()
+        D = self._den()
+        if not D:
+            return None, True
+        values = {}
+        for reps in {r for _c, r in list(num) + list(den)}:
+            if not reps:
+                values[reps] = D
+                continue
+            hit = self.unit[tuple(reps)]
+            if hit is None:
+                values[reps] = ring.zero
+                continue
+            key, parity = hit
+            m = self.minors.minor(*key)
+            m = self._one() if m is None else m
+            values[reps] = -m if parity & 1 else m
+        if combining is not None:
+            combining()
+        nd = linear_ratio(ring, values, num, den)
+        if nd is None:
+            raise ValueError("the denominator combination is zero")
+        tn, td = cancelled_terms(ring, *nd)
+        t1 = time.perf_counter()
+        self._factors = 0
+        pair = (self._pair(tn, td) if tn
+                else (sp.Integer(0), sp.Integer(1)))
+        n_terms = len(tn) + len(td)
+        self.stats.update(
+            t_ring=t1 - t0, t_sympy=time.perf_counter() - t1,
+            terms=n_terms,
+            factors=self._factors / n_terms if n_terms else 0.0)
+        if progress is not None:
+            progress(max(self.n_minors, 1), max(self.n_minors, 1))
+        return pair, False
 
     def det_ratio(self, x: sp.Symbol, val):
         """(D(x=val) - D(x=0)) / D(x=0) for the determinant D, as a

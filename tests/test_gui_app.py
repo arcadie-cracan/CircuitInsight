@@ -538,8 +538,9 @@ def test_solve_form_selector_dispatches_and_shows_budget(qapp, tmp_path):
 
 
 def test_summary_leads_with_the_template(qapp):
-    """U-D: the designer numbers — A0, GBW, per-root formulas — head the
-    Summary, coming from template_form on the result's own tf."""
+    """U-D: the designer numbers — A0, GBW, per-root formulas — open
+    the Summary's detail, coming from template_form on the result's own
+    tf, under the headline of the value, the roots and the accuracy."""
     from circuitinsight.gui.app import MainWindow
 
     win = MainWindow()
@@ -554,8 +555,9 @@ def test_summary_leads_with_the_template(qapp):
         assert "A0" in r.template_text
         assert "pole" in r.template_text
         txt = win.summary.toPlainText()
-        # the template block precedes the exact record
-        assert txt.index("A0") < txt.index("DC gain")
+        # the headline, then the template block under "detail"
+        assert txt.index("DC gain") < txt.index("\ndetail\n") \
+            < txt.index("A0")
     finally:
         win.close()
 
@@ -637,7 +639,7 @@ def test_reduce_bench_scan_apply_revert(qapp):
         # the reduced circuit by itself: the reduced symbol set, with
         # the lumped equivalents in it and no vanished symbol
         assert "ranking the reduced" in win.estimate_lbl.text()
-        assert _wait_bg(qapp, lambda: win.keep_tbl.rowCount() > 0,
+        assert _wait_bg(qapp, lambda: win.keep_tbl.rowCount() > 0 and win.keep_tbl.isEnabled(),
                         timeout=60)
         names = {win.keep_tbl.item(i, 0).text()
                  for i in range(win.keep_tbl.rowCount())}
@@ -1049,20 +1051,23 @@ def test_advisors_surface_in_the_gui(qapp):
         assert "removal scan" in win.statusBar().currentMessage()
 
         atts = win.controller.pole_attribution("VIND", n_poles=2)
-        before = win.summary.toPlainText()
         win._on_attribution_done(atts)
         txt = win.summary.toPlainText()
-        assert txt.startswith(before)
         assert "pole attribution" in txt and "set by" in txt
+        # an answer sits under the headline, before the detail
+        assert txt.index("pole attribution") < txt.index("\ndetail\n")
 
         stories = win.controller.explain_numerals("VIND", "vout")
         # the handler now receives (aligned result, stories) so the
         # display can be refreshed when the configuration drifted
         win._on_explain_done((win.result, stories))
         txt2 = win.summary.toPlainText()
-        assert txt2.startswith(txt)
         assert "the numbers, explained" in txt2 and "den s^0" in txt2
         assert "ratio attribution" in txt2       # the displayed numerals
+        # both answers kept, both above the detail
+        assert "pole attribution" in txt2
+        assert txt2.index("the numbers, explained") < \
+            txt2.index("\ndetail\n")
 
         # the Expression payload carries the numeral hover data
         from circuitinsight.gui import view as _view
@@ -1343,7 +1348,8 @@ def test_whatif_refuses_lowest_order_and_status_states_the_consequence(
     try:
         assert r_low.reduced_order
         s_low = win._result_status(r_low)
-        assert "LOWERED to" in s_low and "over the band" in s_low
+        # an unstable model reads "its fit to the full model over ..."
+        assert "lowered to" in s_low and "the full model over" in s_low
 
         win._rebuild_whatif(r_low)
         assert not win._wf_sliders, "lowest order must refuse sliders"
@@ -1579,7 +1585,10 @@ def test_strategy_dropdown_gates_the_reduction(qapp, tmp_path):
             warnings.simplefilter("ignore", UserWarning)
             r = win.reduce_sync()
         assert getattr(r, "strategy", None) == "stability"
-        assert "PM" in r.warnings[0] or "unity crossing" in r.warnings[0]
+        # the headline follows the unstable-model flag when there is one
+        head = next(w for w in r.warnings
+                    if not w.startswith("UNSTABLE MODEL"))
+        assert "PM" in head or "unity crossing" in head
         assert any("margins" in d or "criterion" in d for d in r.details)
     finally:
         win.close()
@@ -1655,6 +1664,13 @@ def test_log_names_the_reason_when_a_phase_total_grows(qapp, tmp_path):
         text = win.logview.toPlainText()
         assert "70 -> 74" in text
         assert "accepted a reactance" in text
+        # later growths of the same phase are summed up at its end
+        win._set_phase("evaluating", 7, 77)
+        win._set_phase("evaluating", 8, 79)
+        win._set_phase("solving")
+        text = win.logview.toPlainText()
+        assert "74 -> 77" not in text and "77 -> 79" not in text
+        assert "evaluating total grew 3 times in all, 70 -> 79" in text
     finally:
         win._t0 = None
         win.close()
@@ -1882,10 +1898,10 @@ def test_summary_grows_the_approximation_ledger(qapp, tmp_path):
         win.out_combo.setCurrentText("vout")
         win.solve_sync()
     try:
-        assert _wait_bg(qapp, lambda: "approximation ledger"
+        assert _wait_bg(qapp, lambda: "approximations made"
                         in win.summary.toPlainText()),             "the ledger advisor must land in the Summary"
         txt = win.summary.toPlainText()
-        assert "× budget" in txt
+        assert "× the allowed error" in txt
         assert "measured end to end" in txt
     finally:
         win.close()
@@ -1915,7 +1931,7 @@ def test_async_open_shows_the_window_first(qapp, tmp_path):
         assert win.in_combo.count() > 0
         assert win.result is None, "first light must NOT be synchronous"
         assert _wait_bg(qapp, lambda: win.result is not None),             "first light lands from the worker"
-        assert _wait_bg(qapp, lambda: win.keep_tbl.rowCount() > 0),             "the auto keep plan fills the table from the advisors"
+        assert _wait_bg(qapp, lambda: win.keep_tbl.rowCount() > 0 and win.keep_tbl.isEnabled()),             "the auto keep plan fills the table from the advisors"
         assert _wait_bg(qapp,
                         lambda: "auto keep-set"
                         in win.statusBar().currentMessage())
@@ -2610,7 +2626,7 @@ def test_async_open_ends_with_a_current_result(qapp, tmp_path):
         warnings.simplefilter("ignore", UserWarning)
         win.open_session(str(FIX / "tb_ota5t.cin.json"), str(FIX / "psf"),
                          async_open=True)
-        assert _wait_bg(qapp, lambda: win.keep_tbl.rowCount() > 0
+        assert _wait_bg(qapp, lambda: win.keep_tbl.rowCount() > 0 and win.keep_tbl.isEnabled()
                         and win.result is not None
                         and getattr(win.result, "_circuit_key", {}).get(
                             "matches") == tuple(sorted(
@@ -2917,7 +2933,7 @@ def test_impedance_target_label_and_solve_on_demand(qapp):
         # the keep ranking follows the response: choosing a target
         # re-ranks for Z (the transfer ranking comes back on the way
         # out); choosing NEVER solves
-        assert _wait_bg(qapp, lambda: win.keep_tbl.rowCount() > 0,
+        assert _wait_bg(qapp, lambda: win.keep_tbl.rowCount() > 0 and win.keep_tbl.isEnabled(),
                         timeout=60)
         launched = []
         real_launch = win._launch
@@ -2934,7 +2950,7 @@ def test_impedance_target_label_and_solve_on_demand(qapp):
         assert not win._probe_act.isVisible()
         assert launched == []                  # a selection is not a command
         assert "Solve to compute" in win.statusBar().currentMessage()
-        assert _wait_bg(qapp, lambda: win.keep_tbl.rowCount() > 0,
+        assert _wait_bg(qapp, lambda: win.keep_tbl.rowCount() > 0 and win.keep_tbl.isEnabled(),
                         timeout=60)
         z_top = win.keep_tbl.item(0, 0).text()
         # the GUI ranks over the band the plot shows (the slider),
@@ -2997,7 +3013,7 @@ def test_impedance_target_label_and_solve_on_demand(qapp):
             warnings.simplefilter("ignore", UserWarning)
             win._impedance_user_spec({"node": "I0.net1", "ref": "vout"},
                                      solve=False)
-        assert _wait_bg(qapp, lambda: win.keep_tbl.rowCount() > 0,
+        assert _wait_bg(qapp, lambda: win.keep_tbl.rowCount() > 0 and win.keep_tbl.isEnabled(),
                         timeout=60)
         assert "TRANSFER" in win.statusBar().currentMessage()
         # the ranking follows the band: a settled band drag re-ranks
@@ -3005,7 +3021,7 @@ def test_impedance_target_label_and_solve_on_demand(qapp):
         # _rank_band_timer -> _rerank_on_band
         win.keep_tbl.setRowCount(0)
         win._rerank_on_band()
-        assert _wait_bg(qapp, lambda: win.keep_tbl.rowCount() > 0,
+        assert _wait_bg(qapp, lambda: win.keep_tbl.rowCount() > 0 and win.keep_tbl.isEnabled(),
                         timeout=60)
         assert win._rank_band_timer.isSingleShot()
     finally:
@@ -3306,7 +3322,7 @@ def test_surviving_ticks_stay_visible_and_clearable(qapp, tmp_path):
         win.in_combo.setCurrentText("VIND")
         win.out_combo.setCurrentText("vout")
     try:
-        assert _wait_bg(qapp, lambda: win.keep_tbl.rowCount() > 0,
+        assert _wait_bg(qapp, lambda: win.keep_tbl.rowCount() > 0 and win.keep_tbl.isEnabled(),
                         timeout=60)
         # tick two rows from the BOTTOM half, then refill with the
         # same ranking: the order stays PURE rank order -- ticked
@@ -3508,8 +3524,8 @@ def test_order_cap_spin_reaches_the_textbook_two_pole_form(qapp, tmp_path):
             r = win.reduce_sync()
         assert r.reduced_order
         assert "reduced to 2 reactance(s)" in r.warnings[0]
-        assert "NOT MET at the order cap" in r.warnings[0]
-        assert "raise the cap" in r.warnings[0]
+        assert "NOT MET at the reactance limit" in r.warnings[0]
+        assert "raise the limit" in r.warnings[0]
         labels = {lbl.strip(): tex for lbl, tex in view._expr_lines(r)}
         d = labels["D(s) ="]
         assert "s^{2}" in d and "s^{3}" not in d
@@ -3518,6 +3534,6 @@ def test_order_cap_spin_reaches_the_textbook_two_pole_form(qapp, tmp_path):
         # the snap: no 10^18 leading numeral on a form that is otherwise
         # the textbook's
         assert "10^{" not in d and "10^{" not in labels["N(s) ="]
-        assert any("order cap (2)" in x for x in r.details)
+        assert any("reactance limit (2)" in x for x in r.details)
     finally:
         win.close()

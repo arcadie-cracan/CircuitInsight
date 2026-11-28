@@ -470,6 +470,11 @@ class Analyzer:
 
         from .analysis.sensitivity import _reactive_symbols
 
+        keep = norm_keep_list(keep)
+        keep_set = set(() if is_all(keep) else keep)
+        reactive = _reactive_symbols(self)
+        # the ticked reactances start in the model the reduction judges,
+        # so the model solved below is the one it judged
         red = self.dominant_reactances(inp, out, tol_db, fmin, fmax, metric,
                                        exclude=exclude,
                                        max_elements=max_elements,
@@ -478,16 +483,17 @@ class Analyzer:
                                        phase_tol_deg=phase_tol_deg,
                                        eps=eps,
                                        strategy=strategy,
-                                       strategy_opts=strategy_opts,
+                                       strategy_opts=dict(
+                                           strategy_opts or {},
+                                           ticked=sorted(keep_set
+                                                         & set(reactive))),
                                        progress=progress, note=note)
-        keep = norm_keep_list(keep)
-        keep_set = set(() if is_all(keep) else keep)
-        reactive = _reactive_symbols(self)
         sysm = self.system(inp)
         # drop every reactance that is neither dominant (selected) nor explicitly
         # kept symbolic; zero its value so the substitution folds it out.
         dropped = {n for n in reactive if n in sysm.values} \
             - set(red.selected) - keep_set
+        red.zeroed = sorted(dropped)    # the model the solve below reads
         vals = dict(sysm.values)
         for n in dropped:
             vals[n] = 0.0
@@ -496,6 +502,9 @@ class Analyzer:
             # removed reactance would stay in the expression as a symbol
             # worth zero, and every reader after this one would print it
             keep = [n for n in sysm.symbols if n not in dropped]
+        from .phases import SOLVING, announce
+
+        announce(note, SOLVING)
         H = solve_tf(replace(sysm, values=vals), out, keep,
                      progress=progress)
         return H, red
@@ -749,16 +758,17 @@ class Analyzer:
     def plan_keep(self, inp: str, out: str, budget_s: float,
                   metric: str = "complex", fmin: float | None = None,
                   fmax: float | None = None, max_keep: int = 16,
-                  max_terms: int | None = None):
+                  max_terms: int | None = None, price=None):
         """Pick the largest band-ranked keep-set whose estimated symbolic
         solve fits `budget_s` seconds: rank symbols by band_sensitivities(),
         add them most-impactful-first while the time estimate stays within
-        budget, and within `max_terms` of answer when given. Returns a
-        KeepPlan (.keep, .dropped, .estimate)."""
+        budget, and within `max_terms` of answer when given. `price` maps
+        a keep list to the SolveEstimate of another solve than the
+        transfer. Returns a KeepPlan (.keep, .dropped, .estimate)."""
         from .analysis.estimate import plan_keep
 
         return plan_keep(self, inp, out, budget_s, metric, fmin, fmax,
-                         max_keep, max_terms)
+                         max_keep, max_terms, price=price)
 
     def time_constants(self, inp: str, out: str, *, budget: float = 0.05):
         """The time and transfer constants of tf(inp, out) as formulas:

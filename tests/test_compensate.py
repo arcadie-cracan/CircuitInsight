@@ -145,3 +145,27 @@ def test_servo_bandwidth_and_targets():
     tgt = butterworth_targets(f_h, 2)
     assert np.allclose(np.abs(tgt), f_h)
     assert np.allclose(sorted(np.degrees(np.angle(tgt))), [-135, 135])
+
+
+def test_interpolated_port_polynomials_equal_the_cramer_path(unc_system):
+    """The suggester takes det A and every pair's port numerator
+    Nz = b' adj(A) b from exact evaluation at n + 1 points and one
+    Vandermonde solve, instead of symbolic determinants (407 s of the
+    folded cascode's 1025 s phase-margin search). Exact, so the
+    polynomials are the Cramer path's, coefficient for coefficient."""
+    import sympy as sp
+
+    from circuitinsight.analysis.compensate import (S,
+                                                    port_impedance_rational,
+                                                    port_polys_exact,
+                                                    system_det)
+    from circuitinsight.engine.mna import _det, numeric_A
+
+    _an, sysm = unc_system
+    pairs = [PAIR, ("vout", None), ("I0.net1", None)]
+    D, nums = port_polys_exact(sysm, pairs)
+    symbolic = sp.Poly(sp.expand(_det(numeric_A(sysm))), S)
+    assert D == symbolic and system_det(sysm) == symbolic
+    for p in pairs:
+        Nz, _ = port_impedance_rational(sysm, *p, D=D)
+        assert nums[p] == {k: v for (k,), v in Nz.as_dict().items()}

@@ -135,9 +135,14 @@ def test_pursuit_narrates_its_rounds():
                          FIX / "ota5t" / "psf")
         an = run.analyzer(cap_model="matrix")
 
+    from circuitinsight.phases import PRUNING, parse
+
     notes = []
     red = an.dominant_reactances("VIND", "vout", fmin=1e3, fmax=3e8,
                                  eps=0.10, note=notes.append)
+    # the stage name for the progress bar, then the narration
+    assert parse(notes[0]) == PRUNING
+    notes = [n for n in notes if parse(n) is None]
     assert notes and "baseline" in notes[0] and "candidates" in notes[0]
     rounds = [n for n in notes if n.startswith("round ")]
     assert len(rounds) == len(red.selected)

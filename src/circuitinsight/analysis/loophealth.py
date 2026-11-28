@@ -294,7 +294,7 @@ def loop_readout(freqs, h, *, tf=None, certificate=None,
         ro.open_loop_rhp = _rhp_groups(poles)
         if certificate is None:
             try:
-                from .marginledger import stability_certificate
+                from .stability import stability_certificate
                 certificate = stability_certificate(tf)
             except Exception:                      # noqa: BLE001
                 certificate = None

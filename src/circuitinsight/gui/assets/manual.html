@@ -139,7 +139,10 @@ only over the band you select. A leading numeral in
 A<sub>0</sub> (0.98&hellip;, a collapsed ratio of unkept parameters on
 the path) is divided out when the snapped form still meets the budget
 against the full response &ndash; a measured, recorded step, so the
-whiteboard form carries no 0.98.</td></tr>
+whiteboard form carries no 0.98. A reactance the search keeps but you
+did not tick stays in the model as a number: the Summary's
+<i>letters</i> line names them, and ticking one brings it back as a
+letter.</td></tr>
 </table>
 <p>The two answer different questions. Measured on a 17-pole folded
 cascode at a 1 dB tolerance: full order returned the same degree
@@ -151,6 +154,67 @@ something. Exact shows neither tolerance nor band. Full order shows
 the dB/degree collapse budgets and a fixed tolerance tube. Lowest
 order shows the <b>tolerance strategy</b> dropdown, its strategy's
 own spins, and the band slider.</p>
+
+<p><b>Reading the plot and the Summary.</b> Hover the Bode plot to read
+every drawn trace at the cursor &ndash; the frequency, each trace's
+magnitude and phase &ndash; on the line under the plot; click to drop a
+marker with its values, double-click to clear the markers. To read a
+given frequency, type it in the field beside that line &ndash;
+<code>1M</code>, <code>100k</code>, <code>10 MHz</code> &ndash; and press
+Enter: a marker drops there. On a closed-loop transfer from the supply
+a marker also gives the supply rejection, the inverse of the gain. An exact
+result's plot starts a decade below its lowest pole or zero. The Summary
+leads with the answer &ndash; the loop condition, the DC value, the poles
+and zeros, the margins of a loop and one accuracy line, the same one the
+status bar quotes &ndash; and puts the designer form and the record
+under <i>detail</i>. A transfer from a source that feeds a supply rail,
+recognized by its net name such as <i>vdd</i>, adds a <i>supply
+rejection</i> line: the inverse of the gain in dB, which is the PSRR for
+a unity-gain loop. The source list names that source <i>supply</i>,
+and the loop probe and the suggested signal input by their roles. The answers of <b>Attribute poles</b> and
+<b>Explain the numbers</b> join the headline, above <i>detail</i>.
+A formula keeps some coefficients as numerals, lumped values of the
+circuit; a <i>numerals</i> line gives each one's unit, found by balance
+against the symbols' units, so <code>19.82 p</code> in a pole reads as
+S&sup2;, a product of two conductances, and the pole checks in rad/s. Advisories about the circuit, such as two poles
+close together, are listed there as notes; the warning strip keeps only
+warnings about the result on screen. When the lowest pole has no formula
+of its own &ndash; it shares one polynomial with its neighbours, or is one
+of a complex pair &ndash; a <i>formulas</i> line says so and names the
+next step. <b>File &rsaquo; Copy expression as LaTeX</b> copies what the
+Expression pane shows, in your aliases, as one <code>align*</code> block;
+the expanded polynomial has its own entry.</p>
+
+<p><b>Ticks that follow the question.</b> The symbols ticked when a run
+opens are a plan for its first transfer. Setting an impedance target
+re-plans them from Z's own ranking, as many as the plan had &ndash; but
+only while they are still the automatic plan: a tick you set is never
+replaced. The lowest-order pursuit prefers, among the reactances that
+improve the fit, one that keeps the full model free of right-half-plane
+poles; a reduced model that still has one is flagged first.</p>
+
+<p><b>Closed or open loop.</b> An stb testbench closes the amplifier's
+loop through its probe. On the Transfer and Impedance tools, <b>open
+loop at IPRB0</b> cuts the probe for signals, holding its input side at
+signal ground, and solves the open-loop transfer or impedance on the
+closed loop's own operating point, in any form: the gain and the output
+impedance of the amplifier itself. The box is <b>on by default</b>, and
+the first light is the open loop too. A transfer from the supply is the
+exception: its rejection is read on the closed loop, so choosing the
+supply as the input clears the box. Once you set the box yourself, it
+stays as you set it. With the box cleared the result is the closed
+loop's: on a unity-gain bench VIND&rarr;vout reads about &minus;6 dB,
+and the status line and the top of the Summary say <i>closed loop
+through IPRB0</i>. The simulator's AC curve belongs to the closed loop,
+so it is not overlaid on an open-loop result. Explain the numbers and
+Explain per numeral read the circuit the result was solved on, open or
+closed: on the Miller bench the open-loop A0 is owned by the gds of the
+input pair, its load and the output stage. The symbol ranking, the
+default ticks and Suggest keep set read the same circuit as the solve,
+so with the loop open they name the output conductances that set the
+open-loop gain; setting or clearing the box ranks the table again and
+keeps your ticks. A gain from a source that drives an ideal balun carries
+the balun's factor of one half, which the numerals line names.</p>
 
 <p><b>The strategy states what is judged; the band states where.</b>
 A lowest-order result is certified only over a frequency band &ndash;
@@ -170,7 +234,13 @@ dB budget) and unity-crossing frequency. The band's only job is to
 contain the crossover; everything else is forgiven. The result
 reports the margins themselves: "PM 85.2&deg;&rarr;85.0&deg;
 (&Delta;4.9&deg;), fc 12.7 MHz". With no unity crossing in the band
-it says so instead of inventing margins to preserve.</td></tr>
+it says so instead of inventing margins to preserve. Margins belong to
+a loop gain, so the strategy is offered on the Loop-gain tool and on a
+transfer that is not a closed loop: on an stb bench, tick the open-loop
+box first. A closed-loop transfer only passes through 0 dB where its
+response falls off, and an impedance has no margins at all, so there
+it is grayed out. The dB figure beside its score is the displayed
+model's worst gain error against the full model on the band.</td></tr>
 <tr><td><b>Rejection (dB)</b></td>
 <td>for CMRR/PSRR studies: the dB curve tracks the full model within
 the budget at every band point, phase unconstrained &ndash; dB error
@@ -197,8 +267,21 @@ steps has exceeded the contract.</p>
 tolerance is not reachable with six reactances, the tool does not
 dump a 26-element model &ndash; it returns the best readable one with
 its achieved numbers and the remedy (narrow the band or relax the
-tolerance). An unreadable model is a failed answer, not a result.
-The <b>tolerance tube</b> shades each strategy's own promise: both
+tolerance). An unreadable model is a failed answer, not a result.</p>
+
+<p><b>How far the coefficients are simplified.</b> After the reactances
+are chosen, the coefficients are simplified as far as the contract
+allows, measured: several allowances are tried, and the one kept gives
+the fewest terms whose error against the full model over the band
+stays within the tolerance &ndash; never more than the collapse budgets
+you set. The two steps do not simply add their errors, so a looser
+simplification can leave a shorter and more accurate form. The
+<b>Simplification</b> dropdown beside the order cap lists Auto and each
+looser allowance the solve measured, with its term count and error
+&ndash; <i>19 terms at 1.1&times;</i>; picking one solves again at
+that allowance. The Summary gives the same list.</p>
+
+<p>The <b>tolerance tube</b> shades each strategy's own promise: both
 budgets across the band for Gain &amp; phase, the phase around the
 crossover for Stability, the magnitude alone for Rejection. The
 reported error is always measured against the full model, never
@@ -226,8 +309,9 @@ designated probe selected. The plot annotates the phase and gain
 margins; the probe-adequacy advisor grades whether this probe's T
 actually predicts closed-loop stability, and its verdict lands in the
 message strip a few seconds after the solve. Ticked symbols make the
-solve a hybrid Tian computation &ndash; four rational solves, roughly
-4&times; the transfer's cost with the same ticks &ndash; so it is
+solve a hybrid Tian computation &ndash; one solve of four
+determinants of the probe system, roughly 2&times; the transfer's cost
+with the same ticks &ndash; so it is
 gated on the keep pane's own budget: over budget, Solve refuses with
 the estimate and the way out (untick, go numeric, or insist) instead
 of running away; the estimate label costs the loop solve while the
@@ -246,7 +330,17 @@ M<sub>s</sub>&nbsp;=&nbsp;max|1/(1&minus;T)|.</li>
 </ul>
 <p>Achievers are ranked by area &ndash; total added capacitance first.
 Selecting a row previews its loop gain instantly; branches above 1 grow
-a nested network one branch at a time.</p>
+a nested network one branch at a time. The PM column gives each row's
+reserve over the PM floor in brackets, <i>70.2&deg; (+0.2)</i>: the
+search sizes a branch to just meet the floor, so raise the floor to keep
+a reserve, and the hint under the table says so when the top row's
+reserve is under 1&deg;. The peak column appears for the goals that
+measure one, mfm and spec; the worst PM and worst peak columns appear
+when the session has an operating-point set. <b>Apply</b> adds the
+chosen branch beside the circuit's own compensation; to replace it,
+name its instances under <i>remove existing</i>, for example
+<code>I0.Cc, I0.Rz</code>, before Suggest. The line after Apply says
+which happened.</p>
 
 <h3><a name="modes"></a>Modes</h3>
 
@@ -274,10 +368,11 @@ function, so the reactance pursuit, the collapse, the snap and the
 order certificate run unchanged. The lowest-order form needs a
 ground-referenced port; between-two-nets impedance offers Exact and
 full order. The target is chosen from the
-circuit, never from a dropdown, and the toolbar label spells it out
+circuit, and the toolbar label spells it out
 (<i>seen by I0</i>, <i>from node smpl to gnd</i>, <i>between nodes
-reg and fdbk</i>): right-click a net for <b>Set as impedance
-target</b> (that net to ground); Ctrl-select two nets for the
+reg and fdbk</i>): the <b>net</b> menu beside the label picks a net to
+ground, the transfer's output first; right-click a net for <b>Set as
+impedance target</b> (that net to ground); Ctrl-select two nets for the
 between-them form; right-click a two-terminal instance for the
 seen-by form &ndash; the element removed, sources zeroed, the
 Thevenin impedance it looks into. Choosing a target re-ranks the
@@ -473,6 +568,9 @@ the header adds grouping by device;
 <b>Analysis &rarr; Solver backend</b> for the solver. The table
 re-ranks itself when the in/out pair changes, after a reduction and
 after a revert, keeping your ticks, so Rank is rarely needed by hand.
+While a new pair or band is ranked the old rows stay, grayed, and a
+Solve meanwhile keeps their ticks; a ranking that fails says so in the
+message strip and leaves the table as it was.
 The Operating point card under the trees starts collapsed; its title
 names the selected device and region. The left side is two full-height
 columns: the circuit (trees, card) and, beside it, the symbols (the
@@ -514,7 +612,11 @@ sets the value. The Summary leads with the <b>ratio attribution</b>:
 a displayed numeral is always a ratio of two coefficients, and shares
 subtract in a ratio, so the common chain cancels and what remains is
 what shapes the number you see. The same attributions appear when you
-hover a numeral in the Expression tab. Shares are exact fractions for
+hover a numeral in the Expression tab. A share is the change of the
+number per 1&nbsp;% change of the parameter: gds_MP2 +97&nbsp;% means
+the number rises 0.97&nbsp;% when gds_MP2 rises 1&nbsp;%. One term of
+a coefficient carries several parameters, so the shares overlap and
+need not add up to 100&nbsp;%. Shares are exact fractions for
 once-stamped parameters; the current keep set is excluded, since
 those are already letters. When a formula line carries SEVERAL
 numerals, their split is not resolvable at the operating point &ndash;
@@ -522,7 +624,15 @@ numerals, their split is not resolvable at the operating point &ndash;
 derivative sweep over the hybrid grid that resolves every collapsed
 numeral (coefficient of s<sup>k</sup> times each kept-letter monomial)
 individually. It costs a few multiples of the solve; afterwards each
-numeral's hover carries its own contributors.</li>
+numeral's hover carries its own contributors. On a loop gain, Explain
+the numbers ranks the coefficients of the numerator and denominator of
+T(s); a lowest-order loop gain is explained on the model it was solved
+on, with the pruned reactances at zero, and so is the per-numeral
+pass. Where the solve divides out a factor common to numerator and
+denominator, both explanations divide it out too. The per-numeral pass
+first runs in float64; numerals it cannot confirm are redone exactly
+when the kept symbols span at most 64 grid points, and otherwise stay
+marked with &asymp;.</li>
 <li><b>Expression</b> renders H(s) in publication form. Hover a symbol
 for its operating-point value; click it to select it in the keep table.
 Hover a
@@ -535,9 +645,13 @@ a closing line giving the actual duration, how it compared with the
 estimate, and which solver backend ran. The status bar shows only the
 current line; this keeps the history, and it is the fastest way to
 report a slow or surprising solve &ndash; select and copy.</li>
-<li><b>Error</b> shows the residual of a budgeted result against the
-full model &ndash; two overlapping Bode curves cannot show a 0.5 dB
-difference; this tab can.</li>
+<li><b>Error</b> shows the residual of the model against its reference
+&ndash; two overlapping Bode curves cannot show a 0.5 dB difference;
+this tab can. The reference is the simulator's AC curve; for a
+lowest-order result with the loop opened, which the closed-loop AC
+curve does not describe, it is the exact solution, and the title says
+which. The blue dashed lines are the allowed error against the full
+model.</li>
 <li><b>What-if</b> gives each kept symbol a slider over
 &times;0.25&nbsp;&ndash;&nbsp;&times;4; loop-gain results track their
 phase margin live. Disabled for lowest-order results, with the reason

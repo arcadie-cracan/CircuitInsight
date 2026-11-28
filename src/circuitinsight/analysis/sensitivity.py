@@ -389,6 +389,28 @@ class ReactanceReduction:
     strategy: str | None = None  # 'plain' | 'stability' | 'rejection'
     met: bool = True             # tolerance reached within the order cap
     metrics: dict = field(default_factory=dict)   # strategy readouts
+    # the reactances set to zero before the final solve, where a
+    # caller solves the pruned model itself (the lowest-order loop gain)
+    zeroed: list = field(default_factory=list)
+    # the ticked reactances: in the model from the start, never a
+    # candidate, judged with it. Left out of the pursuit and added back
+    # for the solve, three of them made the five-transistor OTA's
+    # default lowest order a different model from the one judged
+    # stable (usability rerun)
+    ticked: list = field(default_factory=list)
+
+    @property
+    def kept(self) -> list[str]:
+        """Every reactance the model keeps: the ticked ones, then the
+        ones the reduction chose."""
+        return list(self.ticked) + [n for n in self.selected
+                                    if n not in self.ticked]
+    # the full response on freqs, the reference every score above was
+    # measured against; later approximations of the same result (the
+    # coefficient snap) are judged on this band and this reference
+    h_full: np.ndarray | None = None
+    # the criterion object the reduction scored with
+    criterion: object = None
 
     def report(self) -> str:
         if self.strategy is not None:
@@ -396,7 +418,7 @@ class ReactanceReduction:
                      else self.baseline_db)
             lines = [f"reactance reduction (strategy: {self.strategy}): "
                      f"score {self.baseline_db:.3g} with no reactances "
-                     f"(normalized; <= 1 is within budget)"]
+                     f"(normalized; <= 1 is within the allowed error)"]
             lines.append(f"  band {eng(self.sig_lo, 'Hz')}-"
                          f"{eng(self.sig_hi, 'Hz')}")
             for name, e in zip(self.selected, self.errors_db):
@@ -405,8 +427,8 @@ class ReactanceReduction:
                 lines.append("  (already within tolerance; no reactance "
                              "needed)")
             elif not self.met:
-                lines.append(f"  order cap reached at {final:.3g}x the "
-                             f"budget")
+                lines.append(f"  reactance limit reached at {final:.3g}x "
+                             f"the allowed error")
             return '\n'.join(lines)
         if self.eps is not None:
             lines = [f"reactance reduction (anchored, eps {self.eps:.1%}, "
@@ -487,14 +509,49 @@ def _reactive_symbols(analyzer) -> set[str]:
             for p in analyzer.primitives if p.kind in ("c", "cx", "l")}
 
 
+def _rhp_count(P, Qm) -> int:
+    """Right-half-plane roots of det(P + s Qm). With the DC matrix P
+    invertible, P + s Qm = P (I + s P^-1 Qm), so the roots are
+    s = -1/mu over the nonzero eigenvalues mu of P^-1 Qm (numpy only:
+    scipy is not a dependency)."""
+    try:
+        mu = np.linalg.eigvals(np.linalg.solve(P, Qm))
+    except Exception:                                 # noqa: BLE001
+        return 0
+    big = float(np.abs(mu).max()) if mu.size else 0.0
+    mu = mu[np.abs(mu) > 1e-12 * max(big, 1e-300)]
+    if not mu.size:
+        return 0
+    s = -1.0 / mu
+    scale = float(np.abs(s).max())
+    return int(np.sum(s.real > 1e-9 * scale))
+
+
+def _stability_test(P, Q):
+    """stable(Qm) for the pursuit: True while the reduced model has no
+    more right-half-plane roots than the full one (P, Q)."""
+    full = _rhp_count(P, Q)
+    return lambda Qm: _rhp_count(P, Qm) <= full
+
+
 def _greedy_pursuit(response, err, contrib, react, Q_base, tol, unit,
-                    max_elements, note, progress):
+                    max_elements, note, progress, stable=None):
     """The exact greedy add-back shared by the transfer and loop-gain
     pursuits: start with every selectable reactance removed from the
     s-linear part, add the one whose restoration most reduces the
     criterion error, stop within tolerance or at the cap. `response`
     maps a Q matrix to the complex response array; everything else is
-    the caller's physics."""
+    the caller's physics.
+
+    stable(Q), when given, says whether the reduced model with that Q
+    keeps the full model's right-half-plane count: among the candidates
+    that improve the error, a stable one is preferred to a more accurate
+    unstable one. The five-transistor and Miller OTAs had reduced models
+    with a right-half-plane pole near 500 MHz that the full models lack
+    (usability study)."""
+    from ..phases import PRUNING, announce
+
+    announce(note, PRUNING)
     Qsel = Q_base.copy()
     Hr = response(Qsel)
     baseline = err(Hr)
@@ -506,26 +563,32 @@ def _greedy_pursuit(response, err, contrib, react, Q_base, tol, unit,
     remaining = set(react)
     # per-candidate progress: the number of ROUNDS is unknown up front
     # (the pursuit stops when the tolerance is met), so the reported
-    # total is done + the current round's remainder -- a lower bound
-    # that grows honestly when another round begins
-    ev_done = 0
+    # total is what earlier rounds did plus this round's candidates --
+    # a lower bound that grows once per round, when another begins
+    ev_done = round_start = 0
 
     def track():
         nonlocal ev_done
         ev_done += 1
         if progress is not None:
-            progress(ev_done, ev_done + len(remaining))
+            progress(ev_done, round_start + len(remaining))
 
     while remaining and (max_elements is None or len(selected) < max_elements):
         if baseline <= tol and not selected:
             break
+        round_start = ev_done
         cur = err(Hr)
-        best, best_err = None, cur
+        best, best_err, best_key = None, cur, None
         for c in remaining:                     # exact greedy over all
-            e = err(response(Qsel + contrib[c]))
+            Qc = Qsel + contrib[c]
+            e = err(response(Qc))
             track()
-            if e < best_err - 1e-9:
-                best, best_err = c, e
+            if e >= cur - 1e-9:
+                continue
+            ok = True if stable is None else bool(stable(Qc))
+            key = (0 if ok else 1, e)
+            if best_key is None or key < best_key:
+                best, best_err, best_key = c, e, key
         if best is None:                        # nothing improves -> stop
             break
         selected.append(best)
@@ -544,6 +607,98 @@ def _greedy_pursuit(response, err, contrib, react, Q_base, tol, unit,
     return selected, errors, baseline, Hr
 
 
+#: how many of the last removals the elimination's summary names
+_LAST_NAMED = 5
+
+
+def _stable_pursuit(P, Q, response, err, contrib, react, Q_base, tol, unit,
+                    max_elements, note, progress):
+    """The greedy pursuit, preferring a model that keeps the full model's
+    right-half-plane count without giving up the tolerance for it.
+
+    It runs unconstrained first, the most accurate reactance each round.
+    When that model keeps the count, it is the answer. When it does not,
+    the pursuit runs again preferring at every round a candidate that
+    keeps the count, and the answer is:
+      - the stable model when it meets the tolerance, or when neither
+        does;
+      - the unconstrained model when only it meets the tolerance; the
+        caller flags its right-half-plane roots, and the narration says
+        what the stable pass reached.
+    The Miller and five-transistor OTAs' default reductions take the
+    stable model within budget. On the five-transistor OTA at 10 % to
+    300 MHz the stable pass is stuck at 0.156 after 19 rounds, because
+    round 6 passes over the step the tolerance needs, while the
+    unconstrained one meets 0.10 in nine. The narration of a pass that is
+    not kept is not shown."""
+    stable = _stability_test(P, Q)
+
+    def final_q(sel):
+        Qs = Q_base.copy()
+        for c in sel:
+            Qs = Qs + contrib[c]
+        return Qs
+
+    def emit(lines):
+        for n in lines:
+            note(n)
+
+    # the second pass's evaluations continue the first pass's count, so
+    # the progress the user sees never runs backwards
+    done_first = [0]
+
+    def prog1(done, total):
+        done_first[0] = done
+        if progress is not None:
+            progress(done, total)
+
+    def prog2(done, total):
+        if progress is not None:
+            progress(done_first[0] + done, done_first[0] + total)
+
+    first: list = []
+    out_u = _greedy_pursuit(response, err, contrib, react, Q_base, tol,
+                            unit, max_elements,
+                            None if note is None else first.append,
+                            prog1)
+    if stable(final_q(out_u[0])):
+        if note is not None:
+            emit(first)
+        return out_u
+    second: list = []
+    out_s = _greedy_pursuit(response, err, contrib, react, Q_base, tol,
+                            unit, max_elements,
+                            None if note is None else second.append,
+                            prog2, stable=stable)
+
+    def score(out):
+        return out[1][-1] if out[1] else out[2]
+
+    met_u, met_s = score(out_u) <= tol, score(out_s) <= tol
+    keep_stable = met_s or not met_u
+    if note is not None:
+        if keep_stable and not stable(final_q(out_s[0])):
+            # neither pass found one: the reactances that are always in
+            # (the ticked ones) or every reachable choice leave the roots
+            emit(second)
+            note("no choice of reactances within the limit keeps the "
+                 "full model's right-half-plane count: the reactances "
+                 "that are always in, or the limit, leave this model "
+                 "with roots the full model lacks")
+        elif keep_stable:
+            emit(second)
+            note(f"the most accurate pursuit, {len(out_u[0])} reactances, "
+                 f"left right-half-plane roots the full model lacks; this "
+                 f"one keeps the count")
+        else:
+            emit(first)
+            note(f"this model has right-half-plane roots the full model "
+                 f"lacks; a pursuit that keeps the count reaches "
+                 f"{score(out_s):.3g}{unit} with {len(out_s[0])} "
+                 f"reactances, above the tolerance {tol:g}{unit}")
+    return out_s if keep_stable else out_u
+
+
 def _greedy_elimination(response, err, contrib, react, Q_full, tol,
                         unit, note, progress):
     """The mirror of _greedy_pursuit, for responses the add-back can
@@ -553,22 +708,30 @@ def _greedy_elimination(response, err, contrib, react, Q_full, tol,
     the criterion is met by construction -- and remove the reactance
     whose removal costs least, while the tolerance still holds.
     Returns (kept, errors, Hr)."""
+    from ..phases import PRUNING, announce
+
+    announce(note, PRUNING)
     Qsel = Q_full.copy()
     Hr = response(Qsel)
     kept = list(react)
     errors: list[float] = []
+    removed: list[str] = []
     if note is not None:
         note(f"full model error {err(Hr):.3g}{unit}; tolerance "
              f"{tol:g}{unit}, {len(kept)} removal candidates")
-    ev_done = 0
+    # the total grows once per round, not with every evaluation: done +
+    # the candidates left grew by one each time and logged a line for
+    # it (field report: "evaluating total 2698 -> 2699", hundreds deep)
+    ev_done = round_start = 0
 
     def track():
         nonlocal ev_done
         ev_done += 1
         if progress is not None:
-            progress(ev_done, ev_done + len(kept))
+            progress(ev_done, round_start + len(kept))
 
     while kept:
+        round_start = ev_done
         best, best_err = None, None
         for c in kept:
             e = err(response(Qsel - contrib[c]))
@@ -578,12 +741,19 @@ def _greedy_elimination(response, err, contrib, react, Q_full, tol,
         if best is None:                 # every removal breaks the
             break                        # contract -> done
         kept.remove(best)
+        removed.append(best)
         Qsel = Qsel - contrib[best]
         Hr = response(Qsel)
         errors.append(best_err)
-        if note is not None:
-            note(f"- {best} removed -> error {best_err:.3g}{unit} "
-                 f"({len(kept)} reactance(s) stay)")
+    # one line for the whole elimination, not one per removal (field
+    # report: 73 lines, most at error 0): the count, and the last few
+    # removals, which are the ones that cost error
+    if note is not None and removed:
+        last = ", ".join(f"{c} ({e:.3g}{unit})"
+                         for c, e in zip(removed[-_LAST_NAMED:],
+                                         errors[-_LAST_NAMED:]))
+        note(f"{len(removed)} reactance(s) removed, {len(kept)} stay, "
+             f"error {errors[-1]:.3g}{unit}; the last removed: {last}")
     return kept, errors, Hr
 
 
@@ -600,7 +770,7 @@ def dominant_reactances(analyzer, inp: str, out: str, tol_db: float = 1.0,
                         gain_db: float = 1.0, phase_deg: float = 5.0,
                         pm_deg: float = 5.0, gm_db: float = 2.0,
                         rej_db: float = 3.0, fc_rel: float = 0.10,
-                        cap: int = 6,
+                        cap: int = 6, ticked=(),
                         progress=None, note=None) -> ReactanceReduction:
     """The minimal set of reactive elements that reproduces H(f) over the
     band: start with every reactance removed and greedily add the one whose
@@ -660,6 +830,11 @@ def dominant_reactances(analyzer, inp: str, out: str, tol_db: float = 1.0,
     excl = {n for n in all_react
             if n in exclude or any(n == e or n.endswith("_" + e)
                                    for e in exclude)}
+    # the ticked reactances are kept like the excluded ones: in the
+    # model the pursuit judges, never removed, and counted against the
+    # reactance limit
+    tick = sorted(n for n in all_react if n in set(ticked))
+    excl |= set(tick)
     react = sorted(n for n in all_react if n not in excl)
     # each reactance's contribution to the s-linear part: value * dQ/dvalue
     contrib = {c: stamps[c][0] * stamps[c][2] for c in all_react}
@@ -710,18 +885,20 @@ def dominant_reactances(analyzer, inp: str, out: str, tol_db: float = 1.0,
     tol = crit.tol
     if crit.cap is not None and max_elements is None:
         max_elements = crit.cap       # an unreadable model is a failure
+    if max_elements is not None and tick:
+        max_elements = max(0, max_elements - len(tick))
 
-    selected, errors, baseline, Hr = _greedy_pursuit(
-        response, err, contrib, react, Q_base, tol, crit.unit,
+    selected, errors, baseline, Hr = _stable_pursuit(
+        P, Q, response, err, contrib, react, Q_base, tol, crit.unit,
         max_elements, note, progress)
     final = errors[-1] if errors else baseline
     metrics = crit.metrics(freqs, Hr, sig)
     met = bool(final <= tol + 1e-12)
     if note is not None and strategy is not None and not met:
-        note(f"order cap {max_elements} reached at score {final:.3g} "
-             f"(> 1 = tolerance missed): the response needs more order "
-             f"in this band — narrow the band, relax the tolerance or "
-             f"raise the cap")
+        note(f"reactance limit {max_elements} reached at {final:.3g}× the "
+             f"allowed error (> 1 = missed): the response needs more "
+             f"order in this band — narrow the band, allow more error "
+             f"or raise the limit")
     return ReactanceReduction(selected=selected, errors_db=errors,
                               baseline_db=baseline, tol_db=tol_db,
                               freqs=freqs, metric=metric,
@@ -733,4 +910,6 @@ def dominant_reactances(analyzer, inp: str, out: str, tol_db: float = 1.0,
                               sig_lo=float(freqs[sig].min()),
                               sig_hi=float(freqs[sig].max()),
                               eps=eps, anchor=anchor,
-                              strategy=strategy, met=met, metrics=metrics)
+                              strategy=strategy, met=met, metrics=metrics,
+                              h_full=np.where(valid, H_full, 0.0),
+                              criterion=crit, ticked=tick)

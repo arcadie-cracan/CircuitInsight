@@ -17,8 +17,8 @@ The entry terms and the minor count come exactly from the planned job.
 The number of result terms is the unknown: it is estimated from a few
 hundred numeric determinants at random points of the unit torus
 (polydet.estimate_terms, Parseval's identity), within a factor of two
-on the circuits measured. The hand-over is the larger part of every
-solve of more than a few hundred terms.
+on the circuits measured. The hand-over is the largest phase of every
+solve of more than a thousand terms.
 
     seconds = c0 + c_conv E + c_minor M n + c_ring T + c_prod P n
               + c_handover T (1 + d)
@@ -39,10 +39,15 @@ and live in the one Calibration record beside the interpolation
 model's: built-in defaults, calibrate_direct() for a one-off
 measurement on two ladders (calibrate() runs it), and observe_direct()
 to learn from every real solve, which times its own phases
-(CramerJob.stats). Measured on six circuits from 122 to 132 000 terms,
-each constant stays within a factor of two or three of its default:
-0.8 to 1.8 ms per entry term, 50 to 95 us per minor, 23 to 74 us per
-term in the ring, 13 to 20 us per term and factor in the hand-over.
+(CramerJob.stats). Measured on an idle machine on the eleven solves of
+surveys/Hand analysis/synap/estimate_check.py, 68 to 129 000 terms:
+0.1 to 0.4 ms per entry term, 4 to 9 us per term in the ring on the
+answers of more than a thousand terms, 0.35 to 0.45 us per product and
+unknown on the folded cascode, 0.9 to 1.8 us per term and factor in the
+hand-over; the calibration ladders give 0.36 us per minor and unknown.
+With the built-in constants the estimate is 0.8 to 2.2 times the wall
+clock on those that take more than 0.05 s, and 0.03 s or less on the
+others.
 """
 from __future__ import annotations
 

@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import sympy as sp
 
-from ..engine.mna import MnaError, S, build_mna
+from ..engine.mna import MnaError, S, build_mna, numeric_A
 
 __all__ = ["BiasCandidate", "AcGroundReport", "joint_cost",
            "scan_ac_grounds"]
@@ -155,13 +155,7 @@ def scan_ac_grounds(primitives, ground, inp: str, out: str, *,
         from .loopgain import NumericTian
 
         tian = NumericTian(system, loop_probe)
-    subs = {system.symbols[n]: sp.Float(v)
-            for n, v in system.values.items() if n in system.symbols}
-    A = system.A.xreplace(subs)
-    free = set(A.free_symbols) - {S}
-    if free:
-        raise MnaError("ac-ground scan needs numeric values; missing "
-                       f"{sorted(map(str, free))}")
+    A = numeric_A(system, "ac-ground scan")
     if tian is None and out not in system.node_index:
         raise MnaError(f"output node {out!r} not found (or it is ground)")
 
@@ -236,7 +230,7 @@ def scan_ac_grounds(primitives, ground, inp: str, out: str, *,
                     for j in tian.rows:
                         rd[tag, j] = x[j] - xk * Z[j, idx] / zkk
                 Tp = tian.combine(rd["v", tian.ib], rd["v", tian.p],
-                                  rd["i", tian.ib], rd["i", tian.q])
+                                  rd["i", tian.ib], rd["i", tian.c])
                 r = np.nan_to_num(Tp / resp - 1.0, nan=0.0,
                                   posinf=1e12, neginf=1e12)
             else:
@@ -332,7 +326,7 @@ def _joint_response(fn, z, k_out, ks, freqs, tian=None) -> np.ndarray:
                 out[i] = np.inf
                 continue
             out[i] = tian.combine(rd["v", tian.ib], rd["v", tian.p],
-                                  rd["i", tian.ib], rd["i", tian.q])
+                                  rd["i", tian.ib], rd["i", tian.c])
             continue
         v = Z @ z
         if v[k_out] == 0:
@@ -375,11 +369,7 @@ def joint_cost(primitives, ground, inp: str, out: str, nodes, *,
     if not nodes:
         return 0.0
     system = build_mna(primitives, ground, inp, alias)
-    subs = {system.symbols[n]: sp.Float(v)
-            for n, v in system.values.items() if n in system.symbols}
-    A = system.A.xreplace(subs)
-    if set(A.free_symbols) - {S}:
-        raise MnaError("joint_cost needs numeric values")
+    A = numeric_A(system, "joint_cost")
     missing = [n for n in nodes if n not in system.node_index]
     if out not in system.node_index or missing:
         raise MnaError(f"unknown node(s): {missing or [out]}")
@@ -403,11 +393,7 @@ def joint_metrics(primitives, ground, inp: str, out: str, nodes, *,
         return {"worst_db": 0.0, "worst_deg": 0.0,
                 "score": None if criterion is None else 0.0}
     system = build_mna(primitives, ground, inp, alias)
-    subs = {system.symbols[n]: sp.Float(v)
-            for n, v in system.values.items() if n in system.symbols}
-    A = system.A.xreplace(subs)
-    if set(A.free_symbols) - {S}:
-        raise MnaError("joint_metrics needs numeric values")
+    A = numeric_A(system, "joint_metrics")
     missing = [n for n in nodes if n not in system.node_index]
     if out not in system.node_index or missing:
         raise MnaError(f"unknown node(s): {missing or [out]}")

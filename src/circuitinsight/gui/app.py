@@ -16,6 +16,7 @@ from PySide6.QtGui import QActionGroup, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDoubleSpinBox,
     QFileDialog, QFrame, QGroupBox, QHBoxLayout, QLabel, QMenu, QLineEdit,
+    QStyledItemDelegate,
     QMainWindow,
     QMessageBox,
     QPushButton, QProgressBar, QScrollArea, QSizePolicy,
@@ -78,6 +79,20 @@ class _RestoringHandle(QSplitterHandle):
         super().mouseDoubleClickEvent(ev)
 
 
+SOURCE_ROLE = Qt.UserRole + 7     # a source's role in the source list
+
+
+class _RoleDelegate(QStyledItemDelegate):
+    """A combo's popup row with its role after the name, "VSUP · supply",
+    while the item text, and so currentText(), stays the bare name."""
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        role = index.data(SOURCE_ROLE)
+        if role:
+            option.text = f"{option.text}  ·  {role}"
+
+
 class RestoringSplitter(QSplitter):
     """QSplitter whose handles restore a collapsed pane on double-click;
     `_default_sizes` holds the proportions to come back to."""
@@ -95,6 +110,12 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
     settings_path: str | None = None
 
     def __init__(self):
+        # one number format: the C locale's decimal point in every spin
+        # box, as in every result, whatever the desktop's locale (a
+        # comma locale showed "1,00 dB" beside "3.41 MHz")
+        from PySide6.QtCore import QLocale
+
+        QLocale.setDefault(QLocale.c())
         super().__init__()
         self.setWindowTitle("CircuitInsight")
         self.controller: SessionController | None = None
@@ -175,9 +196,11 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         # QToolBar) shares the row instead of costing a second one.
         self.in_combo.setMinimumWidth(130)
         self.out_combo.setMinimumWidth(130)
+        self.in_combo.setItemDelegate(_RoleDelegate(self.in_combo))
         # the Nets tree mirrors the in/out choice with ▶/◀ arrows
         self.in_combo.currentTextChanged.connect(
-            lambda _t: (self._refresh_net_decor(),
+            lambda _t: (self._auto_open(),
+                        self._refresh_net_decor(),
                         self._refresh_solve_hint(),
                         self._rerank_on_io()))
         self.out_combo.currentTextChanged.connect(
@@ -221,6 +244,27 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         self._in_act = tb.addWidget(self.in_combo)
         self._out_lbl_act = tb.addWidget(QLabel(" out: "))
         self._out_act = tb.addWidget(self.out_combo)
+        # an stb bench closes the loop through its probe: every transfer
+        # is the closed loop's unless the probe is cut (usability study:
+        # VIND->vout at -6 dB read as a wrong open-loop gain)
+        self.open_chk = QCheckBox("open loop")
+        self.open_chk.setToolTip(
+            "Cut the loop at its stb probe for signals, holding the\n"
+            "probe's input side at signal ground, and solve the open-loop\n"
+            "transfer on the closed loop's own operating point. Off, the\n"
+            "probe stays in the circuit and the result is the closed loop's.\n"
+            "On by default, but for a transfer from the supply, whose\n"
+            "rejection is read on the closed loop.")
+        self._open_user = False
+        self.open_chk.clicked.connect(
+            lambda _c: setattr(self, "_open_user", True))
+        self._open_act = tb.addWidget(self.open_chk)
+        self._open_act.setVisible(False)
+        # the ranking reads the circuit the solve reads: a cut or a
+        # closed loop re-ranks the table, ticks carried over
+        self.open_chk.toggled.connect(
+            lambda _on: (self._refresh_strategy_gate(),
+                         self._rerank_on_io()))
         self.probe_lbl = QLabel(" probe: ")
         self.probe_combo = QComboBox()
         self.probe_combo.setMinimumWidth(110)
@@ -241,12 +285,32 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         self.imp_target_lbl = QLabel("")
         self._imp_tpre_act = tb.addWidget(QLabel(" target: "))
         self._imp_target_act = tb.addWidget(self.imp_target_lbl)
+        # ...and a menu of nets beside it, which sets the target through
+        # the same setter as the trees: a pick, not a standing value
+        # that could disagree with the ranking (usability rerun: the
+        # Nets tab was hard to find)
+        from PySide6.QtWidgets import QToolButton
+        self.imp_pick_btn = QToolButton()
+        self.imp_pick_btn.setText("net ▾")
+        self.imp_pick_btn.setToolTip(
+            "Choose the net whose impedance to ground Solve computes.\n"
+            "Between two nets, or seen by an element: select them in the\n"
+            "Nets or Instances tab, or click a wire on the schematic.")
+        self.imp_pick_btn.setPopupMode(QToolButton.InstantPopup)
+        self._imp_pick_menu = QMenu(self.imp_pick_btn)
+        self._imp_pick_menu.aboutToShow.connect(self._fill_imp_pick_menu)
+        self.imp_pick_btn.setMenu(self._imp_pick_menu)
+        self._imp_pick_act = tb.addWidget(self.imp_pick_btn)
         self._imp_tpre_act.setVisible(False)
         self._imp_target_act.setVisible(False)
+        self._imp_pick_act.setVisible(False)
         tb.addSeparator()
         self._solve_act = tb.addWidget(self.solve_btn)
         self._form_act = tb.addWidget(self.form_combo)
-        self._budget_lbl = QLabel(" error budget: ")
+        self._budget_lbl = QLabel(" allowed error: ")
+        self._budget_lbl.setToolTip(
+            "The error budget: how far, in dB and degrees, a simplified\n"
+            "form may move from the full model over the band.")
         self._budget_lbl_act = tb.addWidget(self._budget_lbl)
         self._mag_act = tb.addWidget(self.mag_spin)
         self._phase_act = tb.addWidget(self.phase_spin)
@@ -310,6 +374,19 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             "a model readable; 2 is the textbook two-pole form of a "
             "two-stage amplifier.")
         self._cap_act = tb.addWidget(self.cap_spin)
+        # the coefficient simplification's allowance: after a lowest-
+        # order solve, Auto (the fewest terms within the contract) and
+        # the looser allowances it measured, each with fewer terms at a
+        # larger error. Picking one reruns the solve at that allowance.
+        self.simplify_combo = QComboBox()
+        self.simplify_combo.setToolTip(
+            "How far the coefficients are simplified. Auto keeps the "
+            "fewest terms within the tolerance; the other entries give "
+            "fewer terms at the error shown, measured against the full "
+            "model over the band. Picking one solves again at that "
+            "simplification.")
+        self.simplify_combo.activated.connect(self._on_simplify_chosen)
+        self._simplify_act = tb.addWidget(self.simplify_combo)
         for s in (self.strat_pm_spin, self.strat_gm_spin,
                   self.strat_rej_spin, self.cap_spin):
             s.valueChanged.connect(lambda _v: self._on_strategy_changed())
@@ -318,7 +395,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         self._mag_act.setVisible(False)
         self._phase_act.setVisible(False)
         for a in (self._strategy_act, self._pm_act, self._gm_act,
-                  self._rej_act, self._cap_act):
+                  self._rej_act, self._cap_act, self._simplify_act):
             a.setVisible(False)
         self.toolbar = tb
 
@@ -357,7 +434,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         # suggester never reads the keep set, so the symbols column
         # would only invite ticking into a pointless hybrid Solve
         self.comp_col = self._comp_controls_col()
-        self.comp_col.setMinimumWidth(120)
+        self.comp_col.setMinimumWidth(230)    # the goal combo and labels fit
         self.comp_col.setVisible(False)
         left.addWidget(self.comp_col)
         left.setSizes([300, 330])
@@ -517,6 +594,30 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         pv.setSpacing(0)
         pv.addWidget(band_row)
         pv.addWidget(self.canvas, 1)
+        # the plot readout: hover reads every trace, a click drops a
+        # marker (usability study: values were read by counting pixels)
+        self.readout_lbl = QLabel("")
+        self.readout_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.readout_lbl.setContentsMargins(6, 1, 6, 1)
+        # a long readout must never widen the plot column
+        self.readout_lbl.setSizePolicy(QSizePolicy.Ignored,
+                                       QSizePolicy.Fixed)
+        self.readout_lbl.setMinimumWidth(1)
+        # read the plot at a typed frequency: a marker without the
+        # hover hunt for 1 MHz (usability rerun)
+        self.read_at_edit = QLineEdit()
+        self.read_at_edit.setPlaceholderText("read at, e.g. 1M")
+        self.read_at_edit.setMaximumWidth(120)
+        self.read_at_edit.setToolTip(
+            "Type a frequency (1M, 100k, 2.5e6, 10 MHz) and press Enter "
+            "to drop a marker there; double-click the plot to clear")
+        self.read_at_edit.returnPressed.connect(self._read_at)
+        readout_row = QHBoxLayout()
+        readout_row.setContentsMargins(0, 0, 4, 0)
+        readout_row.setSpacing(4)
+        readout_row.addWidget(self.readout_lbl, 1)
+        readout_row.addWidget(self.read_at_edit, 0)
+        pv.addLayout(readout_row)
         # plot interaction lives beside the plots, not in the window
         # toolbar: a vertical strip keeps the full width for the Bode
         self.nav = NavigationToolbar2QT(self.canvas, self,
@@ -527,6 +628,12 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         # width. The toolbar object stays alive -- matplotlib's canvas
         # shortcuts and any programmatic pan/zoom still route through it
         self.nav.setVisible(False)
+        from .plotreadout import PlotReadout
+
+        self.readout = PlotReadout(
+            self.canvas, self.readout_lbl, nav=self.nav,
+            on_marker=lambda text, f=None: self.statusBar().showMessage(
+                f"marker: {text}{self._psrr_note(f)}"))
         plot_area = QWidget()
         pa = QHBoxLayout(plot_area)
         pa.setContentsMargins(0, 0, 0, 0)
@@ -788,10 +895,16 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         self.a_export.setShortcut("Ctrl+E")
         self.a_export.triggered.connect(self.export)
         self.a_export.setEnabled(False)
-        self.a_copy_tex = m_file.addAction("&Copy H(s) as LaTeX")
+        self.a_copy_tex = m_file.addAction("&Copy expression as LaTeX")
         self.a_copy_tex.setShortcut("Ctrl+L")
+        self.a_copy_tex.setToolTip(
+            "The expression as the Expression pane shows it, in your "
+            "aliases, as one align* block")
         self.a_copy_tex.triggered.connect(self.copy_latex)
         self.a_copy_tex.setEnabled(False)
+        self.a_copy_tex_x = m_file.addAction("Copy expanded H(s) as LaTeX")
+        self.a_copy_tex_x.triggered.connect(self.copy_latex_expanded)
+        self.a_copy_tex_x.setEnabled(False)
         m_file.addSeparator()
         self.a_add_report = m_file.addAction("&Add view to report")
         self.a_add_report.setShortcut("Ctrl+D")
@@ -853,7 +966,10 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         self.a_split.triggered.connect(self._split_advice)
         # the solver backend: set once, rarely -- a radio submenu driving
         # the (hidden) combo that holds the state
-        self._backend_menu = m_an.addMenu("Solver &backend")
+        self._backend_menu = m_an.addMenu("Solver &engine")
+        self._backend_menu.setToolTip(
+            "The solver backend that computes the determinants; auto\n"
+            "picks one for each keep set.")
         self._backend_group = QActionGroup(self)
         self._backend_group.setExclusive(True)
         self._backend_actions = []
@@ -866,7 +982,8 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         self.a_attr.triggered.connect(self.attribute_poles)
         self.a_explain = m_an.addAction("&Explain the numbers")
         self.a_explain.setToolTip(
-            "Which collapsed parameters carry each numeral of H(s): the "
+            "Which collapsed parameters carry each numeral of H(s) or "
+            "of the loop gain T(s): the "
             "unkept symbols are substituted before the solve, so the "
             "numbers in a simplified expression are sums of products "
             "whose names are gone — this ranks them back, per "
@@ -877,10 +994,12 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             "Resolve EACH collapsed numeral of the current symbolic "
             "expression individually — a derivative sweep over the hybrid "
             "grid separates the kept-monomials the operating-point sweep "
-            "cannot. Costs a few multiples of the solve; needs a keep set.")
+            "cannot. Covers H(s) and the loop gain T(s). Costs a few "
+            "multiples of the solve; needs a keep set.")
         self.a_explain_deep.triggered.connect(self.explain_per_numeral)
         m_an.addSeparator()
-        self.a_declare_rr = m_an.addAction("Declare AC as return ra&tio…")
+        self.a_declare_rr = m_an.addAction(
+            "Use the AC analysis as the loop gain (return ra&tio)…")
         self.a_declare_rr.setToolTip(
             "State that this run's AC sweep IS the loop gain: pick the "
             "net whose v(net)/v(input) is the return ratio. Opens the "
@@ -939,7 +1058,8 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         # exact per-device gmb bundle: where gate and bulk sit at the
         # same AC potential, one hat symbol carries gm+gmb; a
         # bulk-tied-to-source gmbs is dropped as inert. Re-opens the run.
-        self.a_lump_gmb = m_dev.addAction("Lump ĝm = gm + gmb")
+        self.a_lump_gmb = m_dev.addAction(
+            "Combine gm and gmb into one ĝm")
         self.a_lump_gmb.setCheckable(True)
         self.a_lump_gmb.setChecked(getattr(self, "mos_model", "separate")
                                    == "lumped-gmb")
@@ -1023,6 +1143,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             self._impedance_target_from_selection)
         self.devices.impedanceSeenRequested.connect(self._impedance_seen_by)
         self.probe_combo.currentTextChanged.connect(self._on_port_text)
+        self.probe_combo.currentTextChanged.connect(self._suggest_gft_ref)
         self.nets_tree.connectionActivated.connect(self._goto_instance)
 
         self.dev_tabs = QTabWidget()
@@ -1264,6 +1385,8 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         # circuit whose features cluster at one resonance was scored
         # at that single frequency (the DC plateau never sampled)
         lo, hi = self.band_slider.values()
+        # read on the GUI thread: the rankers run in the background
+        op = self._opened()
         # resolve the target NOW, on the GUI thread: when Z cannot
         # rank (a port between two internal nets), the table falls
         # back to the transfer ranking -- which misled twice in the
@@ -1278,16 +1401,34 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                 f"ranking, not Z's")
             self._rerank_after_rewrite(
                 f"ranking for {io[0]} → {io[1]} (transfer) …",
-                ranker=lambda: c.rank_symbols(*io, fmin=lo, fmax=hi))
+                ranker=lambda: c.rank_symbols(*io, fmin=lo, fmax=hi,
+                                              opened=op),
+                same_circuit=True)
             return
 
         def rank():
             try:
-                return c.rank_symbols_z(t, fmin=lo, fmax=hi)
+                return c.rank_symbols_z(t, fmin=lo, fmax=hi,
+                                        opened=op)
             except Exception:                     # noqa: BLE001
                 return None
 
-        self._rerank_after_rewrite(f"ranking for {desc} …", ranker=rank)
+        # a seen-by target removes its element, whose symbols the old
+        # rows may tick: only a port keeps the symbol set
+        self._rerank_after_rewrite(f"ranking for {desc} …", ranker=rank,
+                                   replan=True,
+                                   same_circuit="seen_by" not in t,
+                                   extra_ticks=self._node_gds(t))
+
+    def _node_gds(self, spec) -> list[str]:
+        """gds of the devices whose drain sits on an impedance target's
+        node: the conductances that set its low-frequency value."""
+        c = self.controller
+        node = spec.get("node") if isinstance(spec, dict) else None
+        if c is None or not node:
+            return []
+        return ["gds_" + d.name.replace(".", "_") for d in c.devices
+                if d.terminals.get("d") == node]
 
     def _rerank_on_io(self):
         """A changed in/out pair re-ranks the table by itself (as after a
@@ -1305,7 +1446,8 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             return
         self._io_rerank_guard = True
         try:
-            self._rerank_after_rewrite(f"ranking for {inp} → {out} …")
+            self._rerank_after_rewrite(f"ranking for {inp} → {out} …",
+                                       same_circuit=True)
         finally:
             self._io_rerank_guard = False
 
@@ -1606,8 +1748,9 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         worse than a half-second open). NOT pushed to History: History
         records the user's solves, and this is scaffolding."""
         inp, out = self._io()
+        opened = self._open_default_probe(inp)
         r = self.controller.attach_template(
-            self.controller.solve(inp, out, []))
+            self.controller.solve(inp, out, [], opened=opened))
         # the first light IS the transfer: shown only when the session
         # opens INTO the Transfer tool. A restored Impedance session
         # once opened onto a transfer Bode it never asked for (field
@@ -1618,7 +1761,8 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         if mode == "Transfer":
             self._show(r, push_history=False)
             self.statusBar().showMessage(
-                f"first light: {inp} → {out} numeric, "
+                f"first light: {inp} → {out} numeric"
+                f"{f', the loop open at {opened}' if opened else ''}, "
                 f"{db_str(r.dc_gain_db)} — tick symbols and Solve to refine")
         else:
             self.statusBar().showMessage(
@@ -1776,6 +1920,32 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             self.imp_target_lbl.setText(self._imp_desc(spec))
             self.imp_target_lbl.setStyleSheet("")
 
+    def imp_pick_nets(self) -> list[str]:
+        """The nets the target menu offers: the transfer's output first,
+        then the rest by name, ground left out."""
+        c = self.controller
+        if c is None:
+            return []
+        nets = set()
+        for d in c.devices:
+            nets.update(d.terminals.values())
+        nets -= set(c.ground) | {"0"}
+        out = sorted(nets, key=str.lower)
+        try:
+            first = self._io()[1]
+        except Exception:
+            first = None
+        if first in nets:
+            out.remove(first)
+            out.insert(0, first)
+        return out
+
+    def _fill_imp_pick_menu(self):
+        menu = self._imp_pick_menu
+        menu.clear()
+        for net in self.imp_pick_nets():
+            menu.addAction(net, lambda n=net: self._impedance_at_nets(n))
+
     def _impedance_at_nets(self, net: str, ref: str = ""):
         """A Nets-tree pick: one net is Z to ground, two are Z between
         them. Sets the TARGET only; Solve computes."""
@@ -1848,10 +2018,28 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         view.reference_figure(freqs, h, label, margins,
                               fig=self.canvas.figure)
         theme.style_figure(self.canvas.figure)
+        self.readout.forget()
         self.canvas.draw_idle()
         # the figure no longer shows self.result (e.g. the transfer
         # first light): remember, so re-entering Transfer restores it
         self._ref_on_screen = True
+        # ...and the Summary says what IS on screen, not the transfer
+        # first light (usability study: a VIND->vout Summary under the
+        # Loop-gain tool read as the wrong analysis)
+        probe = self.probe_combo.currentText() or "the probe"
+        lines = [f"Loop gain at {probe}, from the simulator ({label}); "
+                 f"no model solved yet"]
+        if getattr(margins, "pm_deg", None) is not None:
+            lines.append(f"PM {margins.pm_deg:.1f}° at "
+                         f"{view.eng(margins.pm_freq_hz, 'Hz')}"
+                         + (f", GM {margins.gm_db:.1f} dB at "
+                            f"{view.eng(margins.gm_freq_hz, 'Hz')}"
+                            if getattr(margins, "gm_db", None) is not None
+                            else ""))
+        lines.append("Solve adds the model's T(s); Explain the margins "
+                     "says which poles and zeros spend the margin.")
+        self.summary.setPlainText("\n".join(lines))
+        self._refresh_solve_hint()
         return True
 
     def _on_mode_changed(self, mode: str):
@@ -1870,6 +2058,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         imp = mode == "Impedance"
         self._imp_tpre_act.setVisible(imp)
         self._imp_target_act.setVisible(imp)
+        self._imp_pick_act.setVisible(imp)
         if imp:
             self._imp_update_target_lbl()
         # Compensate owns the probe in ITS panel (the toolbar combo
@@ -1892,6 +2081,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         for a in (self._in_lbl_act, self._in_act,
                   self._out_lbl_act, self._out_act):
             a.setVisible(io_on)
+        self._refresh_open_chk(mode)
         # a session that opened into another tool kept its first light
         # off screen; entering Transfer with nothing solved shows it
         if mode == "Transfer" and self.result is None \
@@ -2056,7 +2246,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         if shown is not None:
             sizes = self.left_split.sizes()
             i = self.left_split.indexOf(shown)
-            if 0 <= i < len(sizes) and sizes[i] < 120:
+            if 0 <= i < len(sizes) and sizes[i] < shown.minimumWidth():
                 want = 280
                 j = max((k for k in range(len(sizes)) if k != i),
                         key=lambda k: sizes[k])
@@ -2322,7 +2512,8 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             try:
                 ranking = self.controller.rank_symbols(
                     *self._io(), fmin=self.band_slider.values()[0],
-                    fmax=self.band_slider.values()[1])
+                    fmax=self.band_slider.values()[1],
+                    opened=self._opened())
                 self._fill_keep_table(ranking, checked=checked)
             except Exception as exc:
                 self._set_strip(f"keep ticks could not be restored after "
@@ -2476,16 +2667,15 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                 + ("stb loop gain plotted; Solve adds the model"
                    if shown else "Solve for the loop gain"))
         if self.controller.reductions:
-            # NON-modal: a modal .information() blocks on its own event loop
-            # until the user clicks OK, which hangs any headless/automated open.
-            box = QMessageBox(
-                QMessageBox.Icon.Information, "Netlist reduced",
-                "The simulator pruned components with no OP data (0-valued); "
-                "CircuitInsight folded them out:\n\n  "
-                + "\n  ".join(self.controller.reductions), parent=self)
-            box.setModal(False)
-            box.show()
-            self._reduce_box = box                # keep a ref so it isn't GC'd
+            # the strip and the Log, not a window: a separate box opened
+            # on top of the first light and came back (usability study)
+            red = list(self.controller.reductions)
+            for line in red:
+                self.log(f"netlist reduced: {line}")
+            self._set_strip(
+                "the simulator pruned components with no operating-point "
+                "data and CircuitInsight folded them out: "
+                + "; ".join(red), "info")
 
     def _populate(self):
         c = self.controller
@@ -2494,6 +2684,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             combo.clear()
             combo.addItems(items)
         si = c.suggested_input()
+        self._mark_source_roles(si)
         if si:
             self.in_combo.setCurrentText(si)
         so = c.suggested_output()
@@ -2506,7 +2697,12 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         self.probe_combo.addItems(probes)
         self.gft_ref_combo.clear()
         self.gft_ref_combo.addItems(c.nets)
+        self._gft_ref_user = False
+        self._suggest_gft_ref()
+        self._open_user = False
+        self.open_chk.setChecked(self._open_default_probe() is not None)
         self._refresh_tools()
+        self._refresh_open_chk(self.mode_combo.currentText())
         self.history.clear()
         self._history_results = []
         self._report_sections = []
@@ -2567,6 +2763,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         self._refresh_net_decor()
         self._filling = False
         self.keep_tbl.setRowCount(0)
+        self.keep_tbl.setEnabled(True)        # a new circuit, no rank pending
         # a forced backend belongs to the circuit it was chosen for
         c.set_probe_backend(None)
         was, self._filling = self._filling, True
@@ -2648,13 +2845,20 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                 self.controller.set_matches(*groups)
                 self._refresh_matches_label()
                 self._surface_match_conflicts(baseline=self.result)
-            plan = c.suggest_keep(inp, out, self.budget_spin.value())
+            op = self._opened()
+            plan = c.suggest_keep(inp, out, self.budget_spin.value(),
+                                  probe=self._plan_probe(), opened=op)
             lo, hi = self.band_slider.values()
-            ranking = c.rank_symbols(inp, out, fmin=lo, fmax=hi)
+            ranking = c.rank_symbols(inp, out, fmin=lo, fmax=hi,
+                                     opened=op)
             saved = self._restored_ticks(ranking, plan.keep)
             self._fill_keep_table(
                 ranking,
                 checked=saved if saved is not None else list(plan.keep))
+            # the automatic plan, remembered: a later target may re-plan
+            # it, never ticks the user set
+            self._auto_ticks = set(plan.keep) if saved is None else set()
+            self._lowest_default_ticks()
             self._update_estimate()          # the empty-state hint yields
             if saved is None:
                 self._auto_status(name, n, carries, plan.keep)
@@ -2666,6 +2870,13 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                 f"(auto-setup skipped: {type(exc).__name__}).")
         self._opening_guard = False          # autosave may write again
         self._update_crumb()
+
+    def _plan_probe(self):
+        """The probe the default ticks are priced at: the session's own
+        when it opens on the Loop gain tool, else None (a transfer)."""
+        if self.mode_combo.currentText() != "Loop gain":
+            return None
+        return self.probe_combo.currentText() or None
 
     def _read_saved_keep(self):
         """The last-state file's tick list for the CIN being opened, or
@@ -2762,8 +2973,10 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         def live() -> bool:
             return self._auto_token is tok and self.controller is c
 
+        opened = self._open_default_probe(inp)
+
         def fl(_cb):
-            return c.attach_template(c.solve(inp, out, []))
+            return c.attach_template(c.solve(inp, out, [], opened=opened))
 
         def fl_done(r):
             # the FIRST LIGHT closing line is _launch's (verdict=)
@@ -2780,7 +2993,8 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             if self.mode_combo.currentText() == "Transfer":
                 self._show(r, push_history=False)
                 self.statusBar().showMessage(
-                    f"first light: {inp} → {out} numeric, "
+                    f"first light: {inp} → {out} numeric"
+                    f"{f', the loop open at {opened}' if opened else ''}, "
                     f"{db_str(r.dc_gain_db)} — matches and keep plan on "
                     f"the way …")
             else:
@@ -2803,11 +3017,14 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             baseline = getattr(self, "_first_light_result", None) \
                 or self.result
             band = self.band_slider.values()
+            probe = self._plan_probe()
+            op = self._opened()
 
             def compute():
-                plan = c.suggest_keep(inp, out, self.budget_spin.value())
+                plan = c.suggest_keep(inp, out, self.budget_spin.value(),
+                                      probe=probe, opened=op)
                 ranking = c.rank_symbols(inp, out, fmin=band[0],
-                                         fmax=band[1])
+                                         fmax=band[1], opened=op)
                 matched = None
                 if groups:
                     # the matched model's own first light: it warms the
@@ -2832,6 +3049,9 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                         ranking,
                         checked=(saved if saved is not None
                                  else list(plan.keep)))
+                    self._auto_ticks = (set(plan.keep) if saved is None
+                                        else set())
+                    self._lowest_default_ticks()
                     self._update_estimate()
                 if saved is None:
                     self._auto_status(name, n, carries, plan.keep)
@@ -2980,14 +3200,49 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
     def _io(self):
         return self.in_combo.currentText(), self.out_combo.currentText()
 
+    def source_role(self, name: str) -> str:
+        """What a source is, in the source list's words: the supply, the
+        loop probe, the suggested signal input; blank otherwise."""
+        c = self.controller
+        if c is None:
+            return ""
+        try:
+            if name in c.supply_sources():
+                return "supply"
+        except Exception:                         # noqa: BLE001
+            pass
+        # c.probes lists every source a transfer may start from; the
+        # stb probes are loop_probes() -- on the Miller bench VIND read
+        # "loop probe" and the loop stayed closed by default for it
+        try:
+            if name in c.loop_probes():
+                return "loop probe"
+        except Exception:                         # noqa: BLE001
+            pass
+        if name == getattr(self, "_suggested_input", None):
+            return "signal input"
+        return ""
+
+    def _mark_source_roles(self, suggested=None):
+        """Each source in the list says what it is (usability rerun: the
+        list showed VIND, VINC, VSUP, IB, IPRB0 with nothing to say which
+        was the supply)."""
+        self._suggested_input = suggested
+        combo = self.in_combo
+        for i in range(combo.count()):
+            role = self.source_role(combo.itemText(i))
+            combo.setItemData(i, role or None, SOURCE_ROLE)
+            combo.setItemData(i, f"{combo.itemText(i)}: {role}" if role
+                              else None, Qt.ToolTipRole)
+
     def _rank(self):
         if self.controller is None:
             return
         inp, out = self._io()
         lo, hi = self.band_slider.values()
         try:
-            ranking = self.controller.rank_symbols(inp, out,
-                                                   fmin=lo, fmax=hi)
+            ranking = self.controller.rank_symbols(
+                inp, out, fmin=lo, fmax=hi, opened=self._opened())
         except Exception as exc:
             QMessageBox.warning(self, "Rank failed", f"{type(exc).__name__}: {exc}")
             return
@@ -3020,10 +3275,12 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             self.statusBar().showMessage("ranked", 3000)
 
         band = self.band_slider.values()
+        op = self._opened()
 
         def compute():
             try:
-                return c.rank_symbols(inp, out, fmin=band[0], fmax=band[1])
+                return c.rank_symbols(inp, out, fmin=band[0], fmax=band[1],
+                                      opened=op)
             except Exception as exc:
                 return exc
 
@@ -3036,6 +3293,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
 
     def _fill_keep_table(self, ranking, checked=()):
         self._keep_ranked = True
+        self.keep_tbl.setEnabled(True)          # a pending re-rank landed
         self._filling = True
         try:
             values = self.controller.op_values()
@@ -3149,12 +3407,38 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             "io": (inp, out),
             "bench": self.mode_combo.currentText(),
             "op": (getattr(c, "op_index", 0) if c is not None else 0),
+            "form": self._combo_form(),
+            "compensation": self._compensation_key(),
         }
+
+    def _combo_form(self) -> str:
+        """The form the next solve uses: exact, full or lowest."""
+        text = self.form_combo.currentText()
+        if "lowest" in text:
+            return "lowest"
+        return "full" if text.startswith("Simplified") else "exact"
+
+    @staticmethod
+    def _result_form(r) -> str:
+        """The form a result was solved in: exact, full or lowest."""
+        if getattr(r, "reduced_order", False):
+            return "lowest"
+        return "full" if getattr(r, "simplified", False) else "exact"
+
+    def _compensation_key(self) -> tuple:
+        c = self.controller
+        summ = c.compensation_summary() if c is not None else None
+        if not summ:
+            return ()
+        return (tuple((b["node_a"], b["node_b"], b["C"], b["R"])
+                      for b in summ["branches"])
+                + tuple(summ.get("removed") or ()))
 
     _KEY_WORDS = {"reduction": "the working circuit (reduction)",
                   "matches": "the matched pairs", "cap_model": "the cap model",
                   "mos_model": "the MOS model", "io": "the in/out pair",
-                  "bench": "the bench", "op": "the operating point"}
+                  "bench": "the bench", "op": "the operating point",
+                  "form": "the form", "compensation": "the compensation"}
 
     def _refresh_solve_hint(self):
         """The panel is the NEXT solve's input; the plot shows the LAST
@@ -3169,8 +3453,12 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             if then is not None:
                 now = self._circuit_key()
                 for k, v in now.items():
-                    if then.get(k) != v:
-                        reasons.append(self._KEY_WORDS.get(k, k))
+                    if then.get(k) == v:
+                        continue
+                    # a form changed back to the result's own is no change
+                    if k == "form" and v == self._result_form(r):
+                        continue
+                    reasons.append(self._KEY_WORDS.get(k, k))
         # the keep ticks are the NEXT solve's options, not the circuit's
         # state: at start-up the numeric first light sits under an
         # auto-ticked plan by design, and that must not read as stale.
@@ -3181,6 +3469,11 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             if shown is not None and set(shown) != set(self.checked_keep()):
                 ticks = ("the ticked keep set differs from the result on "
                          "screen -- Solve recomputes with the ticks")
+        if getattr(self, "_ref_on_screen", False):
+            # the plot shows the simulator's curve, not a model result:
+            # nothing on screen can be stale (usability study: "Solve *"
+            # greeted a fresh open, naming changes nobody had made)
+            reasons = []
         stale = bool(reasons)
         self.solve_btn.setText("Solve *" if stale else "Solve")
         self.solve_btn.setStyleSheet(
@@ -3281,6 +3574,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         probe = (self.probe_combo.currentText()
                  if mode == "Loop gain" else None)
         ztarget = self._z_rank_target() if mode == "Impedance" else None
+        op = self._opened()
         seq = getattr(self, "_est_seq", 0) + 1
         self._est_seq = seq
         self.estimate_lbl.setText("estimate: …")
@@ -3319,6 +3613,10 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             elif secs > 0.7 * budget:
                 color = theme.WARN                   # amber: close
             self.estimate_lbl.setStyleSheet(f"color: {color};")
+            if (secs is not None and secs > budget and keep
+                    and set(keep) == set(getattr(self, "_auto_ticks", ())
+                                         or ())):
+                self._replan_auto_ticks(budget)
 
         def compute():
             try:
@@ -3329,11 +3627,56 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                         return c.estimate_z(ztarget, keep)
                     except Exception:     # between-nets: transfer cost
                         pass
-                return c.estimate(inp, out, keep)
+                return c.estimate(inp, out, keep, opened=op)
             except Exception as exc:
                 return exc
 
         self._run_bg(compute, done)
+
+    def _replan_auto_ticks(self, budget: float) -> None:
+        """The automatic ticks, planned again when their estimate has
+        moved over the budget: the engine learns its solve-time model
+        from the solves that follow the plan, and on a first run it
+        starts from the default model, so the plan of the open could
+        price over the budget by the first Solve, which then asked
+        first. Only ticks still exactly the plan's are replaced."""
+        if getattr(self, "_replanning", False) or self.controller is None:
+            return
+        c = self.controller
+        inp, out = self._io()
+        probe = self._plan_probe()
+        op = self._opened()
+        before = set(getattr(self, "_auto_ticks", ()) or ())
+        self._replanning = True
+
+        def compute():
+            try:
+                return c.suggest_keep(inp, out, budget, probe=probe,
+                                      opened=op)
+            except Exception as exc:             # noqa: BLE001
+                return exc
+
+        def land(plan):
+            self._replanning = False
+            if isinstance(plan, Exception) or self.controller is not c:
+                return
+            if set(self.checked_keep()) != before:
+                return                            # the user moved a tick
+            new = list(plan.keep)
+            if set(new) == before or not getattr(self, "_last_ranking",
+                                                 None):
+                return
+            self._auto_ticks = set(new)
+            self.log(f"default ticks re-planned: {len(before)} -> "
+                     f"{len(new)} symbols, to fit the {budget:g} s "
+                     f"budget at the current solve-time model")
+            self.statusBar().showMessage(
+                f"default ticks re-planned to fit the {budget:g} s "
+                f"budget: {len(new)} symbols (ticks you set are never "
+                f"changed)")
+            self._fill_keep_table(self._last_ranking, checked=new)
+
+        self._run_bg(compute, land)
 
     def _suggest_keep_dialog(self):
         """The menu entry: ask for the solve-time budget (the hidden spin
@@ -3363,6 +3706,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             return
         inp, out = self._io()
         lowest = "lowest" in self.form_combo.currentText()
+        op = self._opened()
         try:
             if lowest:
                 fmin, fmax = self.band_slider.values()
@@ -3372,13 +3716,14 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                     inp, out, fmin=fmin, fmax=fmax,
                     tol_db=self.mag_spin.value(),
                     strategy=self._strategy(),
-                    strategy_opts=self._strategy_opts())
+                    strategy_opts=self._strategy_opts(), opened=op)
             else:
                 keep = list(self.controller.suggest_keep(
-                    inp, out, self.budget_spin.value()).keep)
+                    inp, out, self.budget_spin.value(), opened=op).keep)
             lo, hi = self.band_slider.values()
             ranking = self.controller.rank_symbols(inp, out,
-                                                   fmin=lo, fmax=hi)
+                                                   fmin=lo, fmax=hi,
+                                                   opened=op)
         except Exception as exc:
             QMessageBox.warning(self, "Suggest failed", f"{type(exc).__name__}: {exc}")
             return
@@ -3400,8 +3745,17 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             return
         # ONE pre-flight for every tool's Solve: an estimate over the
         # time budget asks Continue up front instead of failing later
-        # (or, on the unbudgeted paths, silently running long)
-        budget = self._confirm_over_budget()
+        # (or, on the unbudgeted paths, silently running long). A rerun
+        # the user chose from an engine refusal skips it, unbudgeted.
+        # the simplification allowance picked from the dropdown rides
+        # on this one solve only
+        self._share_now = getattr(self, "_share_once", None)
+        self._share_once = None
+        if getattr(self, "_bypass_once", False):
+            self._bypass_once = False
+            budget = None
+        else:
+            budget = self._confirm_over_budget()
         if budget is False:
             return
         self._insist_budget = budget          # loop gain passes it on
@@ -3422,10 +3776,13 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             desc = self._imp_desc(spec)
             keep = self.checked_keep()
             kw, phrase = self._impedance_form_kw()
+            opened = self._opened()
             self._launch(lambda cb: self.controller.impedance_result(
-                             spec, keep=keep, progress=cb, **kw),
+                             spec, keep=keep, progress=cb, opened=opened,
+                             note=lambda m: self.worker_note(m), **kw),
                          f"impedance {desc}{phrase}"
-                         f"{f' [{len(keep)} kept]' if keep else ''} …")
+                         f"{f' [{len(keep)} kept]' if keep else ''} …",
+                         **self._estimate_kw(kw))
             return
         if self.mode_combo.currentText() == "GFT":
             self.run_gft()
@@ -3445,7 +3802,8 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                              max_seconds=self._insist_budget,
                              note=lambda m: self.worker_note(m), **kw),
                          f"loop gain at {probe}{phrase}"
-                         f"{f' [{len(keep)} kept]' if keep else ''} …")
+                         f"{f' [{len(keep)} kept]' if keep else ''} …",
+                         **self._estimate_kw(kw))
             return
         # Transfer: ONE Solve action; the form selector picks the contract
         form = self.form_combo.currentText()
@@ -3456,10 +3814,29 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             self._launch_reduce()
             return
         inp, out, keep = *self._io(), self.checked_keep()
-        self._launch(lambda cb: self.controller.attach_template(
-                         self.controller.solve(inp, out, keep, progress=cb)),
+        opened = self._opened()
+        # the designer form follows the result, off the solve's job
+        self._launch(lambda cb: self.controller.solve(
+                         inp, out, keep, progress=cb, opened=opened),
                      f"solving {inp} → {out}"
+                     f"{' with the loop open' if opened else ''}"
                      f"{f' [{len(keep)} kept]' if keep else ''} …")
+
+    #: why a lowest-order pass quotes no estimate at launch
+    _LOWEST_EST_WHY = ("no estimate: the keep-set estimate prices the full "
+                       "model's solve, and this pass prunes reactances "
+                       "first, then solves a smaller model")
+
+    def _estimate_kw(self, form_kw: dict) -> dict:
+        """_launch's estimate arguments for a solve of this form. The
+        keep-set estimate prices the exact solve of the whole model; a
+        lowest-order pass runs a pursuit nothing prices and then solves
+        the pruned model, never larger. Quoting the estimate made the
+        bar read "(over)" against the wrong solve, and teaching the
+        time model from such a run taught it the pursuit."""
+        if form_kw.get("form") == "lowest":
+            return dict(est_s=None, est_why=self._LOWEST_EST_WHY)
+        return {}
 
     def _loopgain_form_kw(self) -> tuple[dict, str]:
         """The Loop-gain solve's contract from the form selector --
@@ -3476,7 +3853,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             fl, fh = self.band_slider.values()
             strat = self._strategy()
             return (dict(form="lowest", strategy=strat,
-                         strategy_opts=self._strategy_opts(),
+                         strategy_opts=self._solve_opts(),
                          band_fmin=fl, band_fmax=fh),
                     f" (lowest order, {strat})")
         return {}, ""
@@ -3494,13 +3871,45 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             fl, fh = self.band_slider.values()
             strat = self._strategy()
             return (dict(form="lowest", strategy=strat,
-                         strategy_opts=self._strategy_opts(),
+                         strategy_opts=self._solve_opts(),
                          fmin=fl, fmax=fh),
                     f" (lowest order, {strat})")
         return {}, ""
 
     def _on_form_changed(self, form: str):
+        self._lowest_default_ticks()
         self._refresh_form_ui()
+        # the result on screen keeps its form until Solve: say so
+        self._refresh_solve_hint()
+
+    def _lowest_default_ticks(self):
+        """With the Lowest order form, the automatic ticks hold no
+        reactances: a ticked reactance stays in the model, so the plan's
+        capacitances fixed the order before the reduction could choose
+        (the five-transistor OTA's defaults gave an unstable 3-pole
+        model; usability rerun). Only ticks still exactly the plan's
+        change; ticks the user set are never touched."""
+        if self.controller is None                 or "lowest" not in self.form_combo.currentText():
+            return
+        auto = set(getattr(self, "_auto_ticks", ()) or ())
+        now = self.checked_keep()
+        if not auto or set(now) != auto                 or not getattr(self, "_last_ranking", None):
+            return
+        try:
+            reactive = set(self.controller.reactive_symbols())
+        except Exception:                         # noqa: BLE001
+            return
+        new = [k for k in now if k not in reactive]
+        if len(new) == len(now):
+            return
+        self._auto_ticks = set(new)
+        self._fill_keep_table(self._last_ranking, checked=new)
+        self.log(f"default ticks for Lowest order: {len(now) - len(new)} "
+                 f"reactance(s) unticked, the reduction chooses them")
+        self.statusBar().showMessage(
+            f"Lowest order: the default ticks leave the reactances to the "
+            f"reduction ({len(now) - len(new)} unticked); a reactance you "
+            f"tick stays in the model")
 
     def _refresh_form_ui(self):
         """Every control appears exactly when it means something (gated on
@@ -3542,6 +3951,9 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         # runs: the Reduce bench's scans price under the strategy and
         # band but never pursue, so there the cap would be a dead knob
         self._cap_act.setVisible(lowest)
+        self._simplify_act.setVisible(
+            lowest and mode in self._SHARE_MODES
+            and self.simplify_combo.count() > 1)
         self.band_row.setVisible(contract)
         self._on_band_changed(*self.band_slider.values())
 
@@ -3565,6 +3977,78 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             return {"rej_db": self.strat_rej_spin.value(), **cap}
         return {"gain_db": self.mag_spin.value(),
                 "phase_deg": self.phase_spin.value(), **cap}
+
+    #: the tools whose lowest-order solve takes a simplification
+    #: allowance from the toolbar
+    _SHARE_MODES = ("Transfer", "Impedance", "Loop gain")
+
+    def _solve_opts(self) -> dict:
+        """The contract's options for a lowest-order SOLVE: the strategy
+        options plus, for the one solve the user picked it for, the
+        simplification allowance chosen from the dropdown. Kept out of
+        _strategy_opts, which also feeds the story keep and the pursuit,
+        where the allowance means nothing."""
+        opts = self._strategy_opts()
+        share = getattr(self, "_share_now", None)
+        if share is not None:
+            opts["simplify_share"] = float(share)
+        return opts
+
+    def _share_err(self, result, e) -> str:
+        """An error in the result's criterion units, for the dropdown."""
+        if e is None:
+            return "?"
+        unit = getattr(result, "band_score_unit", "") or ""
+        if result.band_score is None:
+            return f"{e:.2g} dB"
+        if unit == "fraction":
+            return f"{e:.1%}"
+        return f"{e:.2g}×"
+
+    def _refresh_simplify_combo(self, result):
+        """After a lowest-order result: the dropdown offers Auto, the
+        allowance the solve chose, and each looser allowance it measured
+        with fewer terms at a larger error. A result solved at an
+        allowance picked here keeps the list it was picked from, so the
+        user can move between the options."""
+        share = getattr(result, "simplify_share", None)
+        options = tuple(getattr(result, "simplify_options", ()) or ())
+        combo = self.simplify_combo
+        menu = list(getattr(self, "_simplify_menu", []))
+        if share is None:
+            menu = []
+        elif options or not any(s is not None and abs(s - share) < 1e-9
+                                for _, s in menu):
+            err = (result.band_score if result.band_score is not None
+                   else result.mag_err_db)
+            menu = [(f"Auto: {result.n_terms} terms at "
+                     f"{self._share_err(result, err)}", None)]
+            menu += [(f"{n} terms at {self._share_err(result, e)}", f)
+                     for f, n, e in options]
+        self._simplify_menu = menu
+        combo.blockSignals(True)
+        combo.clear()
+        for label, _s in menu:
+            combo.addItem(label)
+        picked = getattr(self, "_share_now", None)
+        idx = 0
+        if picked is not None:
+            for i, (_l, s) in enumerate(menu):
+                if s is not None and abs(s - picked) < 1e-9:
+                    idx = i
+        if menu:
+            combo.setCurrentIndex(idx)
+        combo.blockSignals(False)
+        self._refresh_form_ui()
+
+    def _on_simplify_chosen(self, index: int):
+        """Rerun the solve once at the allowance picked; Auto reruns at
+        the allowance the solve chooses itself, which is cached."""
+        menu = getattr(self, "_simplify_menu", [])
+        if not 0 <= index < len(menu):
+            return
+        self._share_once = menu[index][1]
+        self.solve()
 
     def _strategy_eps_eq(self) -> float:
         """The strategy budget as a comparable relative tolerance, for
@@ -3778,11 +4262,139 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         self._cert_timer.start()          # the band's demand, debounced
         self._rank_band_timer.start()     # ...and the band's ranking
 
+    def _psrr_note(self, f) -> str:
+        """The PSRR beside a marker on a transfer from the supply: the
+        marker gave the gain, -10.61 dB at 1 MHz, and the sign flip was
+        the reader's (usability rerun). Empty elsewhere."""
+        r = self.result
+        if r is None or f is None or getattr(r, "opened", None) \
+                or getattr(r, "qty", "AV") != "AV":
+            return ""
+        if self.source_role(r.inp) != "supply":
+            return ""
+        try:
+            import numpy as np
+
+            fr = np.asarray(r.freqs, dtype=float)
+            if not fr[0] <= f <= fr[-1]:
+                return ""
+            db = float(np.interp(np.log10(f), np.log10(fr),
+                                 20 * np.log10(np.abs(np.asarray(r.h)))))
+        except Exception:                         # noqa: BLE001
+            return ""
+        return (f"; supply rejection {-db:.1f} dB, the inverse of this "
+                f"gain (the PSRR for a unity-gain loop)")
+
+    def _read_at(self):
+        """The read-at field: a marker at the typed frequency."""
+        n = len(self.readout.markers)
+        text = self.readout.read_at(self.read_at_edit.text())
+        if len(self.readout.markers) == n:     # a marker posts its own
+            self.statusBar().showMessage(text)
+
     def simplify(self):
         """Menu/shortcut entry: select the form so the toolbar agrees, then
         run it."""
         self.form_combo.setCurrentText("Simplified · full order")
         self._launch_simplify()
+
+    def _refresh_open_chk(self, mode: str):
+        """The open-loop box: on the Transfer and Impedance tools, when the
+        circuit has an stb probe, named after the probe it cuts."""
+        probes = []
+        if mode in ("Transfer", "Impedance") and \
+                self.controller is not None:
+            try:
+                probes = list(self.controller.loop_probes())
+            except Exception:                     # noqa: BLE001
+                probes = []
+        self._loop_probe_names = probes
+        if probes:
+            self.open_chk.setText(f"open loop at {probes[0]}")
+        self._open_act.setVisible(bool(probes))
+        self._refresh_strategy_gate()
+
+    _STABILITY_ITEM = "Stability (margins)"
+
+    def _stability_off_reason(self) -> str:
+        """Why the Stability strategy does not apply to this tool, or ""
+        when it does: its margins belong to a loop gain. On the folded
+        cascode's closed loop it read the phase where a 9.6 dB peak fell
+        through 0 dB and scored the model 15x on that."""
+        mode = self.mode_combo.currentText()
+        if mode == "Impedance":
+            return ("an impedance is not a loop gain, so it has no "
+                    "margins to keep")
+        if mode == "Transfer" and getattr(self, "_loop_probe_names", []) \
+                and self._opened() is None:
+            return ("this transfer is the closed loop, which has no "
+                    "margins to keep; tick the open-loop box or use the "
+                    "Loop-gain tool")
+        return ""
+
+    def _refresh_strategy_gate(self):
+        """Gray the Stability strategy out where there is no loop gain,
+        with the reason as its tooltip, and step off it if chosen."""
+        combo = getattr(self, "strategy_combo", None)
+        if combo is None:
+            return
+        k = combo.findText(self._STABILITY_ITEM)
+        item = combo.model().item(k) if k >= 0 else None
+        if item is None:
+            return
+        if not hasattr(self, "_stability_tip"):
+            self._stability_tip = combo.itemData(k, Qt.ToolTipRole)
+        why = self._stability_off_reason()
+        item.setEnabled(not why)
+        combo.setItemData(k, ("Not offered here: " + why) if why
+                          else self._stability_tip, Qt.ToolTipRole)
+        if why and combo.currentIndex() == k:
+            combo.setCurrentText("Gain & phase")
+            self.statusBar().showMessage(
+                "strategy set to Gain & phase: " + why)
+
+    def _open_default_probe(self, inp=None):
+        """The probe a transfer or an impedance opens by default, or
+        None. A bench with an stb probe is the amplifier in feedback,
+        and its users asked for the amplifier: the open-loop gain and
+        output impedance, where the closed loop's -6 dB and 5 ohm read
+        as wrong answers (usability rerun, three personas of four). A
+        transfer from the supply stays closed, as its rejection is read
+        on the closed loop; so does one from the probe itself."""
+        c = self.controller
+        if c is None:
+            return None
+        try:
+            probes = list(c.loop_probes())
+        except Exception:                         # noqa: BLE001
+            return None
+        if not probes:
+            return None
+        if inp is None:
+            try:
+                inp = self._io()[0]
+            except Exception:                     # noqa: BLE001
+                inp = None
+        if inp and self.source_role(inp) in ("supply", "loop probe"):
+            return None
+        return probes[0]
+
+    def _auto_open(self):
+        """A changed input re-applies the default, until the user has
+        set the box themselves."""
+        if self.controller is None or self._open_user:
+            return
+        want = self._open_default_probe() is not None
+        if self.open_chk.isChecked() != want:
+            self.open_chk.setChecked(want)
+
+    def _opened(self):
+        """The probe to cut for this solve, or None."""
+        probes = getattr(self, "_loop_probe_names", [])
+        if probes and self._open_act.isVisible() and \
+                self.open_chk.isChecked():
+            return probes[0]
+        return None
 
     def _launch_simplify(self):
         if self.controller is None:
@@ -3793,10 +4405,9 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         # default band -- the slider belongs to the lowest-order form
         fmin, fmax = 1e3, 1e9
         self._launch(
-            lambda cb: self.controller.attach_template(
-                self.controller.simplify(inp, out, keep, mag_db=mag,
-                                         phase_deg=ph, fmin=fmin,
-                                         fmax=fmax, progress=cb)),
+            lambda cb: self.controller.simplify(
+                inp, out, keep, mag_db=mag, phase_deg=ph, fmin=fmin,
+                fmax=fmax, progress=cb, opened=self._opened()),
             f"simplifying {inp} → {out} within {mag} dB / {ph}° over "
             f"{view.eng(fmin, 'Hz')}–{view.eng(fmax, 'Hz')} …")
 
@@ -3810,29 +4421,31 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         if self.controller is None:
             return
         inp, out, keep = *self._io(), self.checked_keep()
-        strat, opts = self._strategy(), self._strategy_opts()
+        strat, opts = self._strategy(), self._solve_opts()
         fmin, fmax = self.band_slider.values()
         knobs = ", ".join(f"{k.split('_')[0]} {v:g}"
                           for k, v in opts.items())
         self._launch(
-            lambda cb: self.controller.attach_template(
-                self.controller.reduce_solve(
-                    inp, out, keep, strategy=strat, strategy_opts=opts,
-                    fmin=fmin, fmax=fmax,
-                    progress=cb, note=lambda m: self.worker_note(m))),
+            lambda cb: self.controller.reduce_solve(
+                inp, out, keep, strategy=strat, strategy_opts=opts,
+                fmin=fmin, fmax=fmax, opened=self._opened(),
+                progress=cb, note=lambda m: self.worker_note(m)),
             f"reducing {inp} → {out} ({strat}: {knobs}) over "
             f"{view.eng(fmin, 'Hz')}–{view.eng(fmax, 'Hz')} …",
             growth_reason=("the pursuit accepted a reactance and re-tries "
                            "the remaining candidates — see the round "
-                           "notes above"))
+                           "notes above"),
+            **self._estimate_kw({"form": "lowest"}))
 
     def solve_sync(self):
         inp, out = self._io()
         self._show(self.controller.attach_template(
-            self.controller.solve(inp, out, self.checked_keep())))
+            self.controller.solve(inp, out, self.checked_keep(),
+                                  opened=self._opened())))
         return self.result
 
     def impedance_sync(self, port, **kw):
+        kw.setdefault("opened", self._opened())
         self._show(self.controller.impedance_result(
             port, keep=self.checked_keep(), **kw))
         return self.result
@@ -3850,7 +4463,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         self._show(self.controller.attach_template(self.controller.simplify(
             inp, out, self.checked_keep(),
             mag_db=self.mag_spin.value(), phase_deg=self.phase_spin.value(),
-            fmin=fmin, fmax=fmax)))
+            fmin=fmin, fmax=fmax, opened=self._opened())))
         return self.result
 
     def reduce_sync(self):
@@ -3858,7 +4471,8 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         fmin, fmax = self.band_slider.values()
         self._show(self.controller.attach_template(self.controller.reduce_solve(
             inp, out, self.checked_keep(), strategy=self._strategy(),
-            strategy_opts=self._strategy_opts(), fmin=fmin, fmax=fmax)))
+            strategy_opts=self._strategy_opts(), fmin=fmin, fmax=fmax,
+            opened=self._opened())))
         return self.result
 
     #: keep the log bounded -- it is a session record, not a data store
@@ -3892,6 +4506,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                   self.a_solve, self.a_simplify, self.a_reduce):
             b.setEnabled(True)
         self.statusBar().showMessage(self._result_status(result))
+        self._attach_template_later(result)
 
     def _result_status(self, result) -> str:
         """One line stating the CONSEQUENCE of the chosen form — the order
@@ -3899,16 +4514,19 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         it is said on every budgeted solve, not buried in a tab."""
         base = (f"{result.inp} → {result.out}:  "
                 f"{db_str(result.dc_gain_db)}, {result.n_terms} terms")
+        loop = getattr(result, "loop_state", "")
+        if loop:
+            # closed or open, said first: on an stb bench the closed
+            # loop's -6 dB was read as a wrong open-loop gain
+            short = (f"open loop at {loop[11:].split(' cut')[0]}"
+                     if loop.startswith("open loop: ") else loop)
+            base = (f"{result.inp} → {result.out} ({short}):  "
+                    f"{db_str(result.dc_gain_db)}, {result.n_terms} terms")
         if result.simplified:
-            n_poles = len(result.poles_hz)
-            pole_s = "pole" if n_poles == 1 else "poles"
-            err = (f"{result.mag_err_db:.2g} dB"
-                   if result.mag_err_db is not None else "?")
-            if getattr(result, "reduced_order", False):
-                base += (f" — LOWERED to {n_poles} {pole_s}, within {err} "
-                         f"over the band")
-            else:
-                base += f" — all {n_poles} {pole_s} kept, within {err}"
+            # the SAME accuracy statement the Summary leads with
+            # (usability study: four different "within" figures)
+            base += " — " + view.accuracy_line(result).removeprefix(
+                "accuracy: ")
         return base + self._backend_note()
 
     def _backend_note(self) -> str:
@@ -3941,32 +4559,26 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         Continue beats a refusal that sends the user hunting for the
         budget spin (field request). Returns the max_seconds to pass:
         the budget (within it), None (the user insisted -- no engine
-        refusal either), or False (do not run)."""
+        refusal either), or False (do not run).
+
+        A lowest-order pass is not asked: the estimate prices the full
+        model's solve, and the pass prunes reactances first and then
+        solves a smaller model (field report: ~411 s asked, 8.7 s run).
+        The engine still gates the pruned solve on the budget."""
         budget = self.budget_spin.value()
+        if (self.form_combo.currentText() == "Simplified · lowest order"
+                and self.mode_combo.currentText()
+                in ("Transfer", "Loop gain", "Impedance")):
+            return budget
         est = self._est_s
         if not (est and budget and est > budget):
             return budget
-        # the budget "spin" is hidden state (retired from the keep
-        # pane); pointing the user at it was a lie -- the dialog
-        # itself offers the raise instead
-        import math
-        new = min(600.0, math.ceil(est * 1.2 / 10.0) * 10.0)
-        box = QMessageBox(self)
-        box.setWindowTitle("Over the time budget")
-        box.setIcon(QMessageBox.Warning)
-        box.setText(f"This solve is estimated at ~{est:.0f} s — over "
-                    f"the {budget:.0f} s solve-time budget.")
-        once = box.addButton("Continue this once", QMessageBox.AcceptRole)
-        raise_b = box.addButton(f"Raise budget to {new:.0f} s",
-                                QMessageBox.AcceptRole)
-        box.addButton(QMessageBox.Cancel)
-        box.setDefaultButton(once)
-        box.exec()
-        if box.clickedButton() is once:
+        choice, new = self._ask_over_budget(est, budget, "This solve")
+        if choice == "once":
             self.log(f"over-budget solve confirmed by the user "
                      f"(~{est:.0f}s vs {budget:.0f}s budget)")
             return None
-        if box.clickedButton() is raise_b:
+        if choice == "raise":
             self.budget_spin.setValue(new)    # persisted with the rest
             self.log(f"solve-time budget raised to {new:.0f}s "
                      f"(estimate ~{est:.0f}s)")
@@ -3974,6 +4586,61 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         self.statusBar().showMessage("solve not started (over the "
                                      "time budget)")
         return False
+
+    def _ask_over_budget(self, est: float, budget: float, what: str):
+        """The over-budget dialog: ("once", None) to run this solve
+        without a limit, ("raise", seconds) to raise the budget, or
+        (None, None) to cancel. The raise is offered only when the 600 s
+        ceiling covers the estimate. The budget "spin" is hidden state
+        (retired from the keep pane); pointing the user at it was a lie
+        -- the dialog itself offers the raise instead."""
+        import math
+
+        new = math.ceil(est * 1.2 / 10.0) * 10.0
+        box = QMessageBox(self)
+        box.setWindowTitle("Over the time budget")
+        box.setIcon(QMessageBox.Warning)
+        box.setText(f"{what} is estimated at ~{est:.0f} s — over "
+                    f"the {budget:.0f} s solve-time budget.")
+        once = box.addButton("Continue this once", QMessageBox.AcceptRole)
+        raise_b = (box.addButton(f"Raise budget to {new:.0f} s",
+                                 QMessageBox.AcceptRole)
+                   if new <= 600.0 else None)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(once)
+        box.exec()
+        if box.clickedButton() is once:
+            return "once", None
+        if raise_b is not None and box.clickedButton() is raise_b:
+            return "raise", new
+        return None, None
+
+    def _offer_bypass(self, msg: str) -> None:
+        """An engine refusal with an estimate in it (SolveTooLarge) asks
+        what the pre-flight would have asked, with the engine's own
+        estimate, and reruns the solve on Continue or Raise (field
+        request: a bypass, not a blunt refusal). A refusal without an
+        estimate, a symbol space no solver finishes, offers nothing."""
+        import re
+
+        m = re.search(r"estimated ([0-9.]+) s", msg)
+        if m is None or self.controller is None:
+            return
+        est, budget = float(m.group(1)), self.budget_spin.value()
+        choice, new = self._ask_over_budget(
+            est, budget, "The engine estimates this solve")
+        if choice == "once":
+            self.log(f"refused solve run anyway by the user "
+                     f"(~{est:.0f}s vs {budget:.0f}s budget)")
+            self._bypass_once = True
+        elif choice == "raise":
+            self.budget_spin.setValue(new)
+            self.log(f"solve-time budget raised to {new:.0f}s after the "
+                     f"engine's refusal (estimate ~{est:.0f}s)")
+        else:
+            return
+        self._clear_strip()
+        self.solve()
 
     def _on_failed(self, msg):
         self._tick.stop()
@@ -3984,6 +4651,9 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                   self.a_solve, self.a_simplify, self.a_reduce):
             b.setEnabled(True)
         self._log_finish("FAILED")
+        # the reason belongs in the log too: a pasted log showed two
+        # FAILED lines and nothing else, the message only on the strip
+        self.log(f"  {msg}")
         self.tabs.setCurrentWidget(self.logview)  # the error is HERE
         self.statusBar().showMessage("solve failed")
         # the refusal's remedies are written for the API; the GUI user
@@ -3993,10 +4663,9 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         if "SolveTooLarge" in msg:
             msg = msg.replace(
                 "pass max_seconds=None to insist",
-                f"raise the time budget (now "
-                f"{self.budget_spin.value():.0f} s, under Keep "
-                f"symbolic) to insist")
+                "choose Continue in the dialog to insist")
             self._set_strip("solve refused: " + msg, "warn")
+            self._offer_bypass(msg)
         else:
             self._set_strip("solve failed: " + msg, "error")
         if msg.startswith("EngineDied"):
@@ -4052,12 +4721,22 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             pass                                  # decoration only
         view.bode_figure(result, self.canvas.figure, overlays=overlays)
         theme.style_figure(self.canvas.figure)
+        self.readout.forget()
         self.canvas.draw_idle()
+        try:
+            self._refresh_simplify_combo(result)
+        except Exception:                         # noqa: BLE001
+            pass                                  # a convenience only
         if not self._showing_from_history and push_history:
             self._push_history(result)
             if result.warnings:
-                self._set_strip("⚠ "
-                                + "   ".join(result.warnings), "warn")
+                # one line: the first warning, and how many more the
+                # Summary holds -- the strip ran to two dense lines
+                more = len(result.warnings) - 1
+                self._set_strip(
+                    "⚠ " + result.warnings[0]
+                    + (f"   (+{more} more in the Summary)" if more else ""),
+                    "warn")
             elif not result.out.startswith("T@"):
                 self._clear_strip()
         # the slider covers exactly what the data covers: its range
@@ -4087,9 +4766,10 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             self.err_canvas.draw_idle()
         self._render_expr()
         self._rebuild_whatif(result)
-        for b in (self.a_export, self.a_copy_tex,
+        for b in (self.a_export, self.a_copy_tex, self.a_copy_tex_x,
                   self.a_add_report, self.a_export_csv):
             b.setEnabled(True)
+        self._gate_explain_actions(result)
 
     def _refresh_ledger(self, result):
         """Append the approximation ledger to the Summary, computed off
@@ -4109,10 +4789,66 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         def done(rep):
             if self.result is not result or isinstance(rep, Exception):
                 return
+            if getattr(self, "_ref_on_screen", False):
+                # the loop bench's reference took the screen after this
+                # result was shown: an stb run opened onto the closed-
+                # loop transfer's Summary when this landed late
+                # (usability rerun). Showing the result again recomputes
+                # the record.
+                return
             eqs = (self.controller.equivalent_elements()
                    if self.controller is not None else [])
+            self._shown_ledger = (result, rep, eqs)
             self.summary.setPlainText(
                 self._summary_with_extras(result, rep, eqs))
+
+        self._run_bg(compute, done)
+
+    def _attach_template_later(self, result):
+        """The designer form, after the result is on screen: on the Miller
+        transfer with the default ticks the solve takes 0.1 s and the form
+        20 s, and the user waited for both before seeing anything
+        (usability rerun). The Summary's detail fills in when it lands,
+        if the result is still the one shown."""
+        if (self.controller is None or result is None
+                or getattr(result, "tf", None) is None
+                or getattr(result, "template_text", None) is not None
+                or str(result.out).startswith(("T@", "Z(", "Z seen by "))):
+            return
+        c = self.controller
+        self._template_pending = result
+        pending_msg = self._result_status(result) + "  — designer form …"
+        self.statusBar().showMessage(pending_msg)
+
+        def compute():
+            try:
+                return c.attach_template(result)
+            except Exception as exc:              # noqa: BLE001
+                return exc
+
+        def done(res):
+            if getattr(self, "_template_pending", None) is result:
+                self._template_pending = None
+            if self.controller is not c or isinstance(res, Exception) \
+                    or res is None:
+                return
+            # the engine returns a copy: carry its fields onto the shown one
+            for name in ("template_text", "formula_note"):
+                v = getattr(res, name, None)
+                if v is not None:
+                    setattr(result, name, v)
+            if self.result is not result or \
+                    getattr(self, "_ref_on_screen", False):
+                return
+            led = getattr(self, "_shown_ledger", None)
+            rep, eqs = (led[1], led[2]) if led and led[0] is result \
+                else (None, ())
+            self.summary.setPlainText(
+                self._summary_with_extras(result, rep, eqs))
+            # only our own pending note is replaced: a later message,
+            # such as a ranking's, is the user's newest news
+            if self.statusBar().currentMessage() == pending_msg:
+                self.statusBar().showMessage(self._result_status(result))
 
         self._run_bg(compute, done)
 
@@ -4123,18 +4859,35 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         clobbered by whichever advisory lands last (field case: the
         approximation report landed after Explain's stories and wiped
         them; the engine process stretched the window)."""
-        txt = view.summary_text(result)
+        txt = view.summary_text(result, ledger)
         if ledger is not None:
             txt += "\n\n" + self._ledger_text(ledger, eqs)
+        # the answers to a question asked of this result -- Explain the
+        # numbers, Attribute poles -- go right under the headline, not
+        # at the end of a 6000-character Summary (usability rerun)
+        answers = []
         try:
             keep = result.keep if isinstance(result.keep, list) else []
             stories = (self.controller.cached_numerals(
-                result.inp, result.out, keep=keep)
+                result.inp, result.out, keep=keep,
+                zeroed=tuple(getattr(result, "zeroed", ())),
+                opened=getattr(result, "opened", None))
                 if self.controller is not None else None)
         except Exception:                         # noqa: BLE001
             stories = None
-        if stories:
-            txt += "\n\n" + self._stories_text(stories)
+        att = getattr(self, "_pole_attribution", None)
+        if att is not None and att[0] is result:
+            answers.append(att[1])
+        deep = getattr(self, "_per_numeral_text", None)
+        if deep is not None and deep[0] is result:
+            answers.append(deep[1])            # carries the ratio lines
+        elif stories:
+            answers.append(self._stories_text(stories))
+        if answers:
+            head, sep, rest = txt.partition("\n\ndetail\n")
+            block = "\n\n".join(answers)
+            txt = (head + "\n\n" + block + sep + rest if sep
+                   else txt + "\n\n" + block)
         return txt
 
     @staticmethod
@@ -4143,31 +4896,41 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         measured end to end, and an over-budget total says so even when
         every step individually passed."""
         lo, hi = rep["band"]
-        lines = [f"approximation ledger — contract: {rep['criterion']}, "
+        # the strategy as the toolbar names it, not its internal name
+        judged = {"plain": "Gain & phase", "stability": "Stability (margins)",
+                  "rejection": "Rejection (dB)",
+                  "anchored": "relative error"}.get(rep["criterion"],
+                                                    rep["criterion"])
+        lines = [f"approximations made — judged by {judged}, "
                  f"band {view.eng(lo, 'Hz')}–{view.eng(hi, 'Hz')} "
-                 f"(≤ 1.00× budget means within it)"]
+                 f"(≤ 1.00× means within the allowed error)"]
+        if rep.get("loop_state"):
+            lines.append(f"  the shown result is measured against the "
+                         f"imported circuit cut the same way — "
+                         f"{rep['loop_state']}")
         for e in rep["entries"]:
             if e["exact"]:
-                lines.append(f"  {e['step']} — exact, no budget spent")
+                lines.append(f"  {e['step']} — exact, no error spent")
             else:
-                lines.append(f"  {e['step']}: {e['score']:.2f}× budget")
+                lines.append(f"  {e['step']}: {e['score']:.2f}× the "
+                             f"allowed error")
         if not rep["entries"]:
             lines.append("  no circuit-level approximations — the "
                          "working circuit IS the imported one")
         lines.append(f"  working circuit vs imported, measured end to "
-                     f"end: {rep['circuit_score']:.2f}× budget")
+                     f"end: {rep['circuit_score']:.2f}× the allowed error")
         if rep.get("grand_score") is not None:
             sv = rep.get("solve_score")
             solve = (f" (the solve's own score: {sv:.2f}×)"
                      if sv is not None else "")
             lines.append(f"  SHOWN RESULT vs imported circuit, measured: "
-                         f"{rep['grand_score']:.2f}× budget{solve}")
+                         f"{rep['grand_score']:.2f}× the allowed "
+                         f"error{solve}")
         worst = rep.get("grand_score", rep["circuit_score"])
         if worst is not None and worst > 1.0:
-            lines.append("  OVER BUDGET: the composition exceeds the "
-                         "contract even though each step may have "
-                         "passed alone — revert a step or relax the "
-                         "budget")
+            lines.append("  OVER THE ALLOWED ERROR: the steps together "
+                         "exceed it even though each may have passed "
+                         "alone — revert a step or allow more error")
         # the lumped equivalents, spelled out: a Geq_net8 in H(s) is
         # a definition the reader must be able to look up
         if eqs:
@@ -4196,7 +4959,9 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         # only the equivalents that actually appear in the shown H(s):
         # a reduction lumps many nodes, the formula mentions a few
         try:
-            present = {str(s) for s in self.result.tf.expr.free_symbols}
+            from ..engine.mna import tf_free_symbols
+
+            present = {str(s) for s in tf_free_symbols(self.result.tf)}
             defs = [d for d in defs if d[0] in present]
         except Exception:                         # noqa: BLE001
             pass
@@ -4215,10 +4980,15 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                 if self.controller is not None:
                     rkeep = (self.result.keep
                              if isinstance(self.result.keep, list) else ())
+                    op = getattr(self.result, "opened", None)
                     stories = self.controller.cached_numerals(
-                        self.result.inp, self.result.out, keep=rkeep)
+                        self.result.inp, self.result.out, keep=rkeep,
+                        zeroed=tuple(getattr(self.result, "zeroed", ())),
+                        opened=op)
                     deep = self.controller.cached_per_numeral(
-                        self.result.inp, self.result.out, keep=rkeep)
+                        self.result.inp, self.result.out, keep=rkeep,
+                        zeroed=tuple(getattr(self.result, "zeroed", ())),
+                        opened=op)
                     if stories or deep:
                         numerals = view.numeral_tips(stories or [],
                                                      deep=deep)

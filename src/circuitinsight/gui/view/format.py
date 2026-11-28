@@ -157,8 +157,16 @@ def latex_eng(e, base: bool = True, wrap: bool = False,
     subs, repl = {}, {}
     for i, f in enumerate(floats):
         t = _tok(i)
-        subs[f] = sp.Symbol(t)
-        val = _eng_coeff_tex(f)
+        # the magnitude goes into the placeholder and the sign stays in
+        # the expression, so sympy writes "- 994.7 f", never the
+        # "+ -994.7 f" the usability study met
+        neg = bool(f < 0)
+        if abs(float(f)) == 1.0 and not (wrap and (line_tag or (
+                num_tags or {}).get(f))):
+            subs[f] = sp.Integer(-1 if neg else 1)    # "- g", not "- 1 g"
+            continue
+        subs[f] = -sp.Symbol(t) if neg else sp.Symbol(t)
+        val = _eng_coeff_tex(-f if neg else f)
         tag = line_tag if line_tag else (num_tags or {}).get(f)
         if wrap and tag:
             val = rf"\htmlData{{num={tag}}}{{{val}}}"
@@ -195,30 +203,11 @@ def _fmt_root(c: complex) -> str:
     return f"{eng(abs(c), 'Hz')} ∠{ang:.0f}°"
 
 def op_unit(name: str) -> str:
-    """SI unit for a device symbol, inferred from its name.
+    """SI unit for a device symbol, inferred from its name: see
+    dimensions.symbol_unit_text, which the numerals' units share."""
+    from ...dimensions import symbol_unit_text
 
-    Two naming schemes coexist: an intrinsic parameter carries the quantity as a
-    prefix (``gm_I0_MN1``, ``cgd_I0_MP2``), while a passive's value symbol is just
-    its (possibly hierarchical) instance name (``I0_Cc``, ``CL``, ``I0_Rz``). For
-    the latter the element type is the leading letter of the *leaf* segment, not
-    of the whole name -- keying off the whole name lets the ``I0_`` prefix
-    masquerade as a current (``I0_Cc`` -> ``14.7 pA``)."""
-    n = name.lower()
-    if n.startswith(("geq_", "ceq_", "req_")):
-        return {"g": "S", "c": "F", "r": "Ω"}[n[0]]   # lumped equivalents
-    if n.startswith(("gm", "gds", "gmb", "go", "gpi", "gmu", "gbd", "gbs")):
-        return "S"                    # trans/output/junction conductances
-    if n.startswith("c"):
-        return "F"                    # intrinsic caps (cgd/cgs/...) and C-named caps
-    # passive value keyed by instance name: type = first letter of the leaf
-    leaf = n.replace(".", "_").split("_")[-1]
-    if leaf.startswith("c"):
-        return "F"                    # capacitance, e.g. I0_Cc
-    if leaf.startswith("r"):
-        return "Ω"                    # resistance, e.g. I0_Rz
-    if leaf.startswith("l"):
-        return "H"                    # inductance
-    return ""
+    return symbol_unit_text(name)
 
 def ranking_rows(ranking, values=None):
     """(name, opval, score, 'peaks @ …') rows from rank_symbols().
