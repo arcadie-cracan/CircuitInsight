@@ -283,6 +283,34 @@ def reduced_loop_gain(analyzer, probe: str, keep=(), *,
     reactance is the same stamp subtraction from Q.
 
     Returns (TransferFunction, ReactanceReduction)."""
+    red, system, vals, keepl = loop_reactance_pursuit(
+        analyzer, probe, keep, tol_db=tol_db, fmin=fmin, fmax=fmax,
+        max_elements=max_elements, phase_tol_deg=phase_tol_deg,
+        strategy=strategy, strategy_opts=strategy_opts,
+        progress=progress, note=note)
+    # with the note: the Log otherwise falls silent after the pursuit
+    # for as long as the solve and its combination take
+    from ..phases import SOLVING, announce
+
+    announce(note, SOLVING)
+    T = loop_gain(dataclasses.replace(system, values=vals), probe,
+                  keepl, progress=progress, note=note)
+    return T, red
+
+
+def loop_reactance_pursuit(analyzer, probe: str, keep=(), *,
+                           tol_db: float = 0.5,
+                           fmin: float = 1e3, fmax: float = 1e7,
+                           max_elements=None, phase_tol_deg=None,
+                           strategy=None, strategy_opts=None,
+                           progress=None, note=None):
+    """The reactance selection of reduced_loop_gain, without its
+    solve: which reactances the lowest-order loop gain keeps over the
+    band under the strategy. Suggest keep set reads it, so the letters
+    it suggests are the ones the solve keeps.
+
+    Returns (ReactanceReduction, system, values with the removed
+    reactances at zero, the keep list)."""
     import math
 
     from ..engine.mna import S
@@ -386,14 +414,7 @@ def reduced_loop_gain(analyzer, probe: str, keep=(), *,
         if n not in set(selected) and n in vals:
             vals[n] = 0.0
             red.zeroed.append(n)
-    # with the note: the Log otherwise falls silent after the pursuit
-    # for as long as the solve and its combination take
-    from ..phases import SOLVING, announce
-
-    announce(note, SOLVING)
-    T = loop_gain(dataclasses.replace(system, values=vals), probe,
-                  keepl, progress=progress, note=note)
-    return T, red
+    return red, system, vals, keepl
 
 
 def return_ratio(system: MnaSystem, source: str,

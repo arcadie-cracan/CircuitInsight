@@ -3724,7 +3724,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                     tol_db=self.mag_spin.value(),
                     strategy=self._strategy(),
                     strategy_opts=self._strategy_opts(), opened=op,
-                    ranking=ranking)
+                    ranking=ranking, probe=self._plan_probe())
             else:
                 keep = list(self.controller.suggest_keep(
                     inp, out, self.budget_spin.value(),

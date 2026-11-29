@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "circuitinsight"
-version = "0.8.2"
+version = "0.8.3"
 description = "Symbolic small-signal circuit analyzer driven by simulator operating-point data"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -36,7 +36,14 @@ dependencies = ["sympy>=1.12", "numpy>=1.26", "gmpy2>=2.1",
 # disables CI silently, so the guard that catches it has to be
 # able to run in the gate venv too
 dev = ["pytest", "pytest-xdist", "jsonschema", "PyYAML"]
-gui = ["PySide6>=6.6", "matplotlib>=3.7"]
+# PySide6 6.12.0 on Python 3.11: every Qt call that returns None takes
+# a reference from None it never gave, and after a few thousand calls
+# the interpreter aborts (none_dealloc). 3.12 made None immortal, so it
+# is safe there. tests/test_gui_pyside_none.py fails on a release that
+# still has it; lift the bound when a 6.12 release passes it.
+gui = ["PySide6>=6.6,<6.12; python_version < '3.12'",
+       "PySide6>=6.6; python_version >= '3.12'",
+       "matplotlib>=3.7"]
 notebook = ["ipywidgets>=8", "matplotlib>=3.7"]
 
 [project.scripts]

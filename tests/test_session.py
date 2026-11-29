@@ -259,6 +259,33 @@ def test_a_cut_probe_holds_the_amplifier_input_either_way_round():
     assert held["IPRB0"] == ("vout", gnd)         # a named side still wins
 
 
+def test_the_loop_story_keep_names_the_loop_gains_own_letters():
+    """On the Loop gain tool the story keep takes its reactances from
+    the loop gain's own pursuit, the one the lowest-order solve runs,
+    not the closed-loop transfer's: every reactance it ticks is one the
+    solve keeps. That pursuit has no order cap, so it ticks the ones the
+    ranking puts first and leaves room for the conductances of A0."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        c = SessionController.open(FIX / "miller" / "tb_ota2s_stb.cin.json",
+                                   FIX / "miller" / "psf_stb")
+    opts = {"gain_db": 1.0, "phase_deg": 5.0, "cap": 6}
+    rank = c.rank_keep(probe="IPRB0", strategy="plain", strategy_opts=opts,
+                       fmin=1e3, fmax=1e9)
+    keep = c.suggest_story_keep("VIND", "vout", fmin=1e3, fmax=1e9,
+                                strategy="plain", strategy_opts=opts,
+                                ranking=rank, probe="IPRB0")
+    assert len(keep) <= 5 and keep[:2] == ["I0_Cc", "CL"]
+    assert sum(n.startswith(("gm_", "gds_")) for n in keep) >= 2
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        r = c.loop_gain("IPRB0", keep, form="lowest", strategy="plain",
+                        strategy_opts=opts, band_fmin=1e3, band_fmax=1e9)
+    reactive = [n for n in keep if not n.startswith(("gm_", "gds_"))]
+    assert set(reactive) <= set(r.reactances_kept)
+    assert set(keep) == {str(x) for x in r.tf.expr.free_symbols} - {"s"}
+
+
 def test_rank_keep_follows_the_designers_choices():
     """The keep ranking prices each symbol by the share of the allowed
     error a 1 % change of it spends, on the response the tool solves,

@@ -2929,7 +2929,8 @@ class SessionController:
                            max_symbols: int = 5,
                            strategy: str | None = None,
                            strategy_opts: dict | None = None,
-                           opened=None, ranking=None) -> list[str]:
+                           opened=None, ranking=None,
+                           probe: str | None = None) -> list[str]:
         """The keep set for a LOWEST-ORDER solve: the letters of the story.
 
         A lowest-order model is A0 and a dominant pole; the useful keeps
@@ -2953,23 +2954,41 @@ class SessionController:
         name no strategy. `opened` reads the circuit with that probe
         cut, as the solve will. `ranking`, names or rank_keep rows,
         orders the conductances: the keep table's own ranking, under the
-        designer's contract and band. Cached."""
+        designer's contract and band. With `probe`, the Loop gain
+        tool's lowest order: the reactances are the ones the loop
+        gain's own pursuit keeps (analysis.loopgain
+        .loop_reactance_pursuit), not the transfer's. Cached."""
         opts = dict(strategy_opts or {})
+        opts.pop("simplify_share", None)
         order = (None if ranking is None else
                  tuple(r[0] if isinstance(r, (tuple, list)) else r
                        for r in ranking))
         key = self._key("storykeep", inp, out, float(fmin),
                         float(fmax), float(tol_db), max_symbols,
                         strategy, tuple(sorted(opts.items())),
-                        self._opened_key(opened), order)
+                        self._opened_key(opened), order, probe)
         if key in self._cache:
             return list(self._cache[key])
         from .analysis.sensitivity import _reactive_symbols
 
         an = self._analyzer_for(opened)
-        red = an.dominant_reactances(inp, out, tol_db, fmin, fmax,
-                                     strategy=strategy,
-                                     strategy_opts=opts or None)
+        if probe:
+            # as loop_gain(form="lowest") runs it: the same criterion,
+            # its phase budget and the order cap
+            from .analysis.criteria import make_criterion
+            from .analysis.loopgain import loop_reactance_pursuit
+
+            crit = make_criterion(strategy=strategy, strategy_opts=opts,
+                                  eps=None, tol_db=tol_db)
+            cph = crit.collapse_budgets()[1] if crit.name else None
+            red = loop_reactance_pursuit(
+                self._analyzer_ready(), probe, (), tol_db=tol_db,
+                fmin=fmin, fmax=fmax, phase_tol_deg=cph,
+                strategy=strategy, strategy_opts=opts)[0]
+        else:
+            red = an.dominant_reactances(inp, out, tol_db, fmin, fmax,
+                                         strategy=strategy,
+                                         strategy_opts=opts or None)
         reacts = list(red.selected)
         reactive = _reactive_symbols(an)
         if order is None:
@@ -2977,6 +2996,16 @@ class SessionController:
             order = tuple(n for n, _ in bs.rank(fmin, fmax))
         conds = [n for n in order
                  if n not in reactive and n not in reacts]
+        room = max(1, max_symbols - 2)
+        if probe and len(reacts) > room:
+            # the loop's backward elimination has no order cap: on the
+            # Miller loop gain over 1 kHz - 1 GHz it kept 14 reactances,
+            # every one a letter, none left for the conductances of A0.
+            # Tick the ones the ranking puts first; the solve keeps the
+            # rest as numbers, so nothing is lost in accuracy
+            pos = {n: i for i, n in enumerate(order)}
+            reacts = sorted(reacts, key=lambda n: pos.get(n, len(pos)))
+            reacts = reacts[:room]
         keep = reacts + conds[:max(0, max_symbols - len(reacts))]
         self._cache[key] = list(keep)
         return keep
