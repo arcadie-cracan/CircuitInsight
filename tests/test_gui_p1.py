@@ -344,8 +344,8 @@ def test_the_loop_opens_by_default_but_for_the_supply(qapp, win):
 
 def test_the_ticks_read_the_loop_the_solve_reads(qapp, win):
     """With the loop open by default, the plan and the ranking read the
-    open loop too: the default ticks name the output conductances that
-    set the open-loop gain, where the closed loop's plan, which the
+    open loop too: the table leads with the output conductances that
+    set the open-loop gain, where the closed loop's ranking, which the
     solve no longer shows, named none. Closing the box re-ranks."""
     import time as _time
 
@@ -360,25 +360,64 @@ def test_the_ticks_read_the_loop_the_solve_reads(qapp, win):
     win.form_combo.setCurrentText("Exact")
     win.budget_spin.setValue(10.0)
     assert win._opened() == "IPRB0"
+
+    def top(k=8):
+        return {r[0] for r in win._last_ranking[:k]}
+
     win._suggest_keep()
-    opened = set(win.checked_keep())
-    assert {"gds_I0_MN3", "gds_I0_MP2"} <= opened
+    # the input pair is matched on open: its gds is one symbol, named
+    # after either device
+    assert "gds_I0_MN3" in top()
+    assert top() & {"gds_I0_MN0", "gds_I0_MN1"}
     win.open_chk.setChecked(False)
     settle()
     win._suggest_keep()
-    closed = set(win.checked_keep())
-    assert not any(n.startswith("gds_") for n in closed)
+    assert not any(n.startswith("gds_") for n in top())
     calls = []
-    real = win.controller.rank_symbols
+    real = win.controller.rank_keep
 
     def spy(*a, **kw):
         calls.append(kw.get("opened"))
         return real(*a, **kw)
 
-    win.controller.rank_symbols = spy
+    win.controller.rank_keep = spy
     win.open_chk.setChecked(True)
     settle()
     assert calls and calls[-1] == "IPRB0"
+
+
+def test_the_loop_gain_table_ranks_the_loop_under_the_contract(qapp, win):
+    """On the Loop gain tool the table ranks the loop gain at the probe,
+    not the closed-loop transfer, under the strategy and band on screen;
+    a change of the strategy ranks it again (field report: a gds owning
+    59 % of T0 sat low in the list)."""
+    import time as _time
+
+    win.mode_combo.setCurrentText("Loop gain")
+    win.form_combo.setCurrentText("Simplified · lowest order")
+    spec = win._rank_spec()
+    assert spec["probe"] == "IPRB0" and "inp" not in spec
+    assert (spec["fmin"], spec["fmax"]) == win.band_slider.values()
+    assert spec["strategy"] == "plain"
+    calls = []
+    real = win.controller.rank_keep
+
+    def spy(**kw):
+        calls.append(kw)
+        return real(**kw)
+
+    win.controller.rank_keep = spy
+    win.strategy_combo.setCurrentText("Stability (margins)")
+    deadline = _time.time() + 30
+    while _time.time() < deadline and not calls:
+        qapp.processEvents()
+        _time.sleep(0.05)
+    assert calls and calls[-1]["strategy"] == "stability"
+    assert calls[-1]["probe"] == "IPRB0"
+    assert _wait_ranked(qapp, win)
+    first = [r[0] for r in win._last_ranking[:3]]
+    assert "I0_Cc" in first
+    assert not any(n.startswith("gds_") for n in first)
 
 
 def test_stability_is_offered_only_on_a_loop_gain(qapp, win):
@@ -555,9 +594,9 @@ def test_an_impedance_target_replans_the_automatic_ticks(qapp, win):
         win._impedance_user_spec({"node": "vout"})
     assert _wait_ranked(qapp, win)
     z_ticks = set(win.checked_keep())
-    lo, hi = win.band_slider.values()
-    z_order = [r[0] for r in win.controller.rank_symbols_z(
-        {"node": "vout"}, fmin=lo, fmax=hi, opened=win._opened())]
+    spec = win._rank_spec()
+    assert spec.get("zspec") == {"node": "vout"}
+    z_order = [r[0] for r in win.controller.rank_keep(**spec)]
     # the plan: Z's top three on the loop the solve reads, and the gds of
     # the devices whose drain is vout, which set Z0 below the ranked band
     # (second rerun: MN3 and MP2 went unnamed until ticked by hand)
@@ -660,7 +699,7 @@ def test_a_rerank_keeps_the_ticks_on_screen_and_says_when_it_fails(qapp,
     def fail(*a, **k):
         raise RuntimeError("no band")
 
-    win.controller.rank_symbols = fail
+    win.controller.rank_keep = fail
     win._rerank_on_io()
     assert win.keep_tbl.rowCount() == n and not win.keep_tbl.isEnabled()
     assert win.checked_keep() == [name]

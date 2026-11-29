@@ -36,7 +36,7 @@ _SOLVE = {
 
 #: the advisor lane: the _run_bg background hints
 _ADVISOR = {
-    "estimate", "estimate_loop", "estimate_z", "rank_symbols",
+    "estimate", "estimate_loop", "estimate_z", "rank_symbols", "rank_keep",
     "rank_symbols_z", "order_certificate", "scan_ac_grounds",
     "scan_removals", "pole_attribution", "advise_split", "assess_probe",
     "match_conflicts", "suggest_matches", "preview_reduction",

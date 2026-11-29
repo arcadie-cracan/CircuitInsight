@@ -230,6 +230,74 @@ def test_the_plan_reads_the_opened_loop():
         c.suggest_story_keep("VIND", "vout", opened="IPRB0")
 
 
+def test_a_cut_probe_holds_the_amplifier_input_either_way_round():
+    """stb reads a probe placed either way round, so cutting it must not
+    go by its terminal order: the side held at signal ground is the
+    amplifier's input, the side with no conductance at DC. Field
+    report: a folded cascode with its probe placed (input, output) had
+    its output held at ground, and its open-loop gain read zero."""
+    import copy
+    from dataclasses import replace
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        c = SessionController.open(FIX / "miller" / "tb_ota2s_stb.cin.json",
+                                   FIX / "miller" / "psf_stb")
+    an = c._analyzer_ready()
+    gnd = an.flat.ground[0]
+    probe = next(p for p in an.primitives if p.inst == "IPRB0")
+    assert probe.nodes == ("vout", "vin_n")
+    rev = copy.copy(an)
+    rev.primitives = [replace(p, nodes=p.nodes[::-1]) if p is probe else p
+                      for p in an.primitives]
+    rev._priced = None
+    for a in (an, rev):
+        cut = next(p for p in a._open(["IPRB0"], "VIND")
+                   if p.inst == "IPRB0")
+        assert cut.nodes == ("vin_n", gnd)
+    held = {p.inst: p.nodes for p in an._open({"IPRB0": "vout"}, "VIND")}
+    assert held["IPRB0"] == ("vout", gnd)         # a named side still wins
+
+
+def test_rank_keep_follows_the_designers_choices():
+    """The keep ranking prices each symbol by the share of the allowed
+    error a 1 % change of it spends, on the response the tool solves,
+    under the chosen strategy and band. On the loop gain the
+    conductances that set T0 rank near the top under Gain & phase,
+    where the closed-loop transfer, which ranked the loop gain's table
+    before, put none in its first ten; under Stability the elements
+    that set the crossing lead; a band above the low-frequency gain
+    drops the conductances."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        c = SessionController.open(FIX / "miller" / "tb_ota2s_stb.cin.json",
+                                   FIX / "miller" / "psf_stb")
+    closed = [n for n, _, _ in c.rank_symbols("VIND", "vout",
+                                              fmin=1.0, fmax=7.29e7)]
+    assert not any(n.startswith("gds_") for n in closed[:10])
+    plain = c.rank_keep(probe="IPRB0", strategy="plain",
+                        strategy_opts={"gain_db": 1.9, "phase_deg": 30.0},
+                        fmin=1.0, fmax=7.29e7)
+    names = [n for n, _, _ in plain]
+    assert {"gds_I0_MN1", "gds_I0_MN3"} <= set(names[:6])
+    scores = [s for _, s, _ in plain]
+    assert scores == sorted(scores, reverse=True) and scores[0] > 0
+    stab = [n for n, _, _ in c.rank_keep(
+        probe="IPRB0", strategy="stability",
+        strategy_opts={"pm_deg": 5.0, "gm_db": 2.0}, fmin=1.0, fmax=7.29e7)]
+    assert stab[0] == "I0_Cc"
+    assert not any(n.startswith("gds_") for n in stab[:6])
+    mid = [n for n, _, _ in c.rank_keep(
+        probe="IPRB0", strategy="plain",
+        strategy_opts={"gain_db": 1.9, "phase_deg": 30.0},
+        fmin=1e3, fmax=1e5)]
+    assert mid.index("gds_I0_MN1") > names.index("gds_I0_MN1")
+    # a transfer with no crossing falls back to Gain & phase
+    tf = c.rank_keep(inp="VIND", out="vout", opened="IPRB0",
+                     strategy="stability", fmin=1.0, fmax=1e3)
+    assert tf[0][1] > 0
+
+
 def test_simplify_stays_in_budget(miller):
     miller.set_matches(("I0.MN0", "I0.MN1"), ("I0.MP0", "I0.MP1"))
     with warnings.catch_warnings():

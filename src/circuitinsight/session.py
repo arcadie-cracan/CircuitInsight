@@ -1466,19 +1466,24 @@ class SessionController:
     SUGGEST_MAX_KEEP = 12
 
     def suggest_keep(self, inp: str, out: str, budget_s: float,
-                     probe: str | None = None, opened=None):
+                     probe: str | None = None, opened=None, ranking=None):
         """Largest band-ranked keep-set whose solve fits `budget_s` and
         whose answer the template and the what-if sliders can still
         take: at most SUGGEST_MAX_KEEP symbols and TEMPLATE_MAX_TERMS
         terms (KeepPlan). With `probe` the ticks are ranked on the
         transfer and priced as the loop gain at that probe, the solve a
         session opened on its stb probe runs first. `opened` ranks and
-        prices the circuit with that probe cut, as the solve reads it."""
+        prices the circuit with that probe cut, as the solve reads it.
+        `ranking`, names or rank_keep rows, is the order to plan from:
+        the keep table's own, under the designer's contract."""
         price = ((lambda keep: self.estimate_loop(probe, keep))
                  if probe else None)
+        ranked = (None if ranking is None else
+                  [r[0] if isinstance(r, (tuple, list)) else r
+                   for r in ranking])
         return self._analyzer_for(opened).plan_keep(
             inp, out, budget_s, max_keep=self.SUGGEST_MAX_KEEP,
-            max_terms=self.TEMPLATE_MAX_TERMS, price=price)
+            max_terms=self.TEMPLATE_MAX_TERMS, price=price, ranked=ranked)
 
     def reactive_symbols(self) -> list[str]:
         """The symbols of the working model that are reactances: the ones
@@ -2924,7 +2929,7 @@ class SessionController:
                            max_symbols: int = 5,
                            strategy: str | None = None,
                            strategy_opts: dict | None = None,
-                           opened=None) -> list[str]:
+                           opened=None, ranking=None) -> list[str]:
         """The keep set for a LOWEST-ORDER solve: the letters of the story.
 
         A lowest-order model is A0 and a dominant pole; the useful keeps
@@ -2946,12 +2951,17 @@ class SessionController:
         cap -- so the letters suggested are the letters that solve
         keeps; the legacy dB pursuit is the fallback for callers that
         name no strategy. `opened` reads the circuit with that probe
-        cut, as the solve will. Cached."""
+        cut, as the solve will. `ranking`, names or rank_keep rows,
+        orders the conductances: the keep table's own ranking, under the
+        designer's contract and band. Cached."""
         opts = dict(strategy_opts or {})
+        order = (None if ranking is None else
+                 tuple(r[0] if isinstance(r, (tuple, list)) else r
+                       for r in ranking))
         key = self._key("storykeep", inp, out, float(fmin),
                         float(fmax), float(tol_db), max_symbols,
                         strategy, tuple(sorted(opts.items())),
-                        self._opened_key(opened))
+                        self._opened_key(opened), order)
         if key in self._cache:
             return list(self._cache[key])
         from .analysis.sensitivity import _reactive_symbols
@@ -2962,8 +2972,10 @@ class SessionController:
                                      strategy_opts=opts or None)
         reacts = list(red.selected)
         reactive = _reactive_symbols(an)
-        bs = an.band_sensitivities(inp, out, fmin=fmin, fmax=fmax)
-        conds = [n for n, _ in bs.rank(fmin, fmax)
+        if order is None:
+            bs = an.band_sensitivities(inp, out, fmin=fmin, fmax=fmax)
+            order = tuple(n for n, _ in bs.rank(fmin, fmax))
+        conds = [n for n in order
                  if n not in reactive and n not in reacts]
         keep = reacts + conds[:max(0, max_symbols - len(reacts))]
         self._cache[key] = list(keep)
@@ -4464,6 +4476,141 @@ class SessionController:
             inp, out, metric=metric, fmin=fmin, fmax=fmax)
         return [(name, float(score), float(bs.peak_frequency(name)))
                 for name, score in bs.rank(fmin, fmax)]
+
+    #: the change each symbol is priced at by rank_keep
+    RANK_STEP = 0.01
+    #: rank_keep's sample density over the band
+    RANK_PER_DECADE = 12
+
+    def rank_keep(self, *, inp: str | None = None, out: str | None = None,
+                  probe: str | None = None, zspec=None,
+                  strategy: str = "plain", strategy_opts: dict | None = None,
+                  fmin: float = 1.0, fmax: float = 1e10,
+                  opened=None) -> list[tuple[str, float, float]]:
+        """The keep table's ranking under the designer's own choices: a
+        list of (name, score, peak_Hz), highest score first.
+
+        The response is the one the tool solves: the loop gain at
+        `probe`, the impedance `zspec`, or the transfer `inp` -> `out`
+        with `opened` cut. Each symbol's score is the share of the
+        allowed error that a 1 % change of it spends, priced by the
+        same BandCriterion the approximation is judged by, built from
+        `strategy` and `strategy_opts`, over [fmin, fmax]. The change
+        is first order, from the exact derivative of the response at
+        each sample. So the ranking follows the strategy, its
+        tolerances and the band: under Stability the elements that
+        move PM, GM and the crossing lead; under Gain & phase those
+        that move the gain and phase inside the band, the ones that set
+        the low-frequency gain among them. The closed-loop transfer
+        ranked the loop gain's table before, where the feedback hid the
+        conductances that set T0 (field report, a folded cascode: a gds
+        owning 59 % of T0 sat low in the list).
+
+        `peak_Hz` is where the symbol moves the response most. A
+        strategy that cannot judge the response, Stability on a
+        response without a crossing, falls back to Gain & phase with
+        its default tolerances. Cached."""
+        from .analysis.criteria import make_criterion
+
+        opts = dict(strategy_opts or {})
+        opts.pop("simplify_share", None)
+        lo, hi = float(fmin), float(fmax)
+        if not (lo > 0 and hi > lo):
+            raise ValueError(f"rank_keep: bad band [{fmin}, {fmax}]")
+        kind = ("loop", probe) if probe else (
+            ("z", repr(zspec)) if zspec is not None else ("tf", inp, out))
+        key = self._key("rank_keep", kind, strategy,
+                        tuple(sorted(opts.items())), round(lo, 9),
+                        round(hi, 3), self._opened_key(opened))
+        if key in self._cache:
+            return list(self._cache[key])
+        n = max(8, int(round(self.RANK_PER_DECADE
+                             * math.log10(hi / lo))) + 1)
+        freqs = np.geomspace(lo, hi, n)
+        H, atoms = self._rank_atoms(freqs, inp=inp, out=out, probe=probe,
+                                    zspec=zspec, opened=opened)
+        ok = np.isfinite(H) & (np.abs(H) > 0)
+        if not ok.any() and opened and not probe:
+            # the cut leaves no response to rank: rank the closed loop
+            # rather than a column of zeros
+            H, atoms = self._rank_atoms(freqs, inp=inp, out=out,
+                                        zspec=zspec, opened=None)
+            ok = np.isfinite(H) & (np.abs(H) > 0)
+        rows = self._rank_score(make_criterion(strategy=strategy,
+                                               strategy_opts=opts),
+                                freqs, H, atoms, ok)
+        if strategy != "plain" and not any(s > 0 for _, s, _ in rows):
+            rows = self._rank_score(make_criterion(strategy="plain"),
+                                    freqs, H, atoms, ok)
+        self._cache[key] = list(rows)
+        return rows
+
+    def _rank_score(self, crit, freqs, H, atoms, ok):
+        """(name, score, peak_Hz) rows, sorted: the criterion's score of
+        the response with one symbol changed by RANK_STEP, ties broken
+        by the largest log-sensitivity in the band."""
+        step = self.RANK_STEP
+        f, h = freqs[ok], H[ok]
+        rows = []
+        for name, a in atoms.items():
+            a = np.nan_to_num(np.asarray(a, dtype=complex)[ok])
+            mag = np.abs(a)
+            if not mag.size or not mag.any():
+                rows.append((name, 0.0, float(np.sqrt(f[0] * f[-1]))
+                             if f.size else 0.0, 0.0))
+                continue
+            try:
+                sc = float(crit.score(f, h, h * (1.0 + step * a)))
+            except Exception:                    # noqa: BLE001
+                sc = 0.0
+            if not np.isfinite(sc):
+                sc = 1e6 if sc > 0 else 0.0
+            i = int(np.argmax(mag))
+            rows.append((name, sc, float(f[i]), float(mag[i])))
+        rows.sort(key=lambda r: (-r[1], -r[3]))
+        return [(n, s, p) for n, s, p, _ in rows]
+
+    def _rank_atoms(self, freqs, *, inp=None, out=None, probe=None,
+                    zspec=None, opened=None):
+        """(H, {symbol: d ln H / d ln x}) on `freqs` for the response
+        rank_keep prices: the loop gain at `probe` through the per-
+        frequency solves the margin ledger uses, else a transfer or an
+        impedance through the band analysis's Jacobi formula."""
+        from .analysis.sensitivity import _band_core
+
+        if probe:
+            from .analysis import tianreads
+            from .analysis.compensate import LoopGainUpdater
+            from .analysis.stamps import collect_stamps
+            from .engine.mna import build_mna
+
+            an = self._analyzer_ready()
+            system = build_mna(an.primitives, an.flat.ground, probe,
+                               an._alias)
+            upd = LoopGainUpdater(system, probe, freqs)
+            T = np.asarray(upd.baseline(), dtype=complex)
+            stamps, vals, _meta = collect_stamps(system, an.primitives,
+                                                 an._alias)
+            atoms = {k: np.zeros(len(freqs), dtype=complex) for k in vals}
+            for m, f in enumerate(upd.freqs):
+                if not (np.isfinite(T[m]) and T[m] != 0):
+                    continue
+                d = tianreads.dT_by_symbol(stamps, vals, 2j * np.pi * f,
+                                           upd.Minv[m], upd.xv[m],
+                                           upd.xi[m], upd.rows)
+                for k, v in d.items():
+                    if k in atoms:
+                        atoms[k][m] = v * vals[k] / T[m]
+            return T, atoms
+        if zspec is not None:
+            base = self._analyzer_for(opened) if opened else None
+            an2, src, node = self._z_probe_analyzer(zspec, base)
+            core = _band_core(an2, src, node, None, None, freqs=freqs)
+        else:
+            core = _band_core(self._analyzer_for(opened), inp, out, None,
+                              None, freqs=freqs)
+        H = np.where(core["valid"], core["H"], np.nan)
+        return H, core["atoms"]
 
     def lumped_gmb(self) -> dict:
         """device -> "lumped" | "dropped (...)" under

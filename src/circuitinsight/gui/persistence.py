@@ -298,10 +298,7 @@ class PersistenceMixin:
         keep_ok = True
         if checked:
             try:
-                ranking = self.controller.rank_symbols(
-                    *self._io(), fmin=self.band_slider.values()[0],
-                    fmax=self.band_slider.values()[1],
-                    opened=self._opened())
+                ranking = self.controller.rank_keep(**self._rank_spec())
                 self._fill_keep_table(ranking, checked=checked)
             except Exception as exc:
                 keep_ok = False

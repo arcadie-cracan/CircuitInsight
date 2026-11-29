@@ -73,8 +73,9 @@ checking one:</p>
 simulator's.</li>
 <li><b>Check the matches.</b> Matched devices share symbols &ndash; that
 is what makes textbook cancellations happen in the algebra.</li>
-<li><b>Choose symbols to keep.</b> Rank scores each parameter's effect on
-the band; tick the ones your question is about. Every keep set is exact
+<li><b>Choose symbols to keep.</b> Rank scores each parameter by what a
+1&nbsp;% change of it does to the answer you asked for; tick the ones
+your question is about. Every keep set is exact
 &ndash; the unkept parameters become their exact operating-point
 values.</li>
 <li><b>Solve.</b> Pick the result form: <b>Exact</b>,
@@ -570,8 +571,24 @@ re-ranks itself when the in/out pair changes, after a reduction and
 after a revert, keeping your ticks, so Rank is rarely needed by hand.
 While a new pair or band is ranked the old rows stay, grayed, and a
 Solve meanwhile keeps their ticks; a ranking that fails says so in the
-message strip and leaves the table as it was.
-The Operating point card under the trees starts collapsed; its title
+message strip and leaves the table as it was.</p>
+
+<p><b>What the score means.</b> A symbol's score is the share of the
+allowed error that a 1&nbsp;% change of it spends, on the response the
+tool solves and under your own choices: the loop gain at the probe on
+the Loop gain tool, the impedance on the Impedance tool, the transfer
+with the loop as the open box says on the Transfer tool; judged by the
+strategy and its tolerances, over the band on the slider, or over the
+whole range for the Exact form. Under <i>Gain &amp; phase</i> the
+conductances that set the low-frequency gain rank high, beside the
+elements that shape the band; under <i>Stability</i> the elements that
+move the phase margin, the gain margin and the crossing lead. Changing
+the form, the strategy, a tolerance, the band or the probe ranks the
+table again and keeps your ticks; Suggest keep set plans from the same
+order. Hover a symbol for its score and the frequency where it moves the
+response most.</p>
+
+<p>The Operating point card under the trees starts collapsed; its title
 names the selected device and region. The left side is two full-height
 columns: the circuit (trees, card) and, beside it, the symbols (the
 keep table over History, both about solves) &ndash; vertical room is
@@ -582,7 +599,7 @@ accuracy &ndash; the rest become the exact rational values of their
 operating point. Simplify's budget is the only accuracy knob.</li>
 <li>Keeping more symbols costs <b>time</b>, multiplicatively &ndash; the
 solve grid is a product over kept symbols. Rank orders parameters by
-their effect on the band; Suggest picks the largest set fitting the time
+the score above; Suggest picks the largest set fitting the time
 budget; the estimate under the table predicts the solve and is checked
 against reality on every run.</li>
 <li><b>Suggest is form-aware.</b> With lowest order selected it proposes

@@ -129,12 +129,16 @@ class Analyzer:
         """The primitives with the named 0 V sources opened for signals.
 
         Each is a vsource in a wire, such as the CIN image of an
-        iprobe. Opening it leaves its p side loose and holds its n
-        side at signal ground, which is what cutting a feedback wire
-        at an amplifier's input does: signal flows from p to n in the
-        convention of a probe placed (output, input). A dict
-        {name: net} names the side to hold instead. The operating point
-        is not touched: this is the small-signal circuit only."""
+        iprobe. Opening it holds the side at the amplifier's input at
+        signal ground and leaves the other side loose, which is what
+        cutting a feedback wire at an amplifier's input does. The input
+        side is found from the circuit, _input_side, since stb reads a
+        probe placed either way round: the order of its terminals
+        cannot say (a folded cascode with its probe placed (input,
+        output) held its output at ground, and its open-loop gain read
+        zero). A dict {name: net} names the side to hold instead. The
+        operating point is not touched: this is the small-signal
+        circuit only."""
         from dataclasses import replace
 
         if isinstance(opened, str):
@@ -147,7 +151,7 @@ class Analyzer:
         for p in self.primitives:
             if p.kind == "vsrc" and p.inst in hold:
                 a, b = p.nodes
-                keep = hold[p.inst] or b
+                keep = hold[p.inst] or self._input_side(p)
                 if keep not in (a, b):
                     raise MnaError(f"opened: {keep!r} is not a terminal net of {p.inst!r} ({a!r}, {b!r})")
                 out.append(replace(p, nodes=(keep, gnd)))
@@ -158,6 +162,45 @@ class Analyzer:
         if missing:
             raise MnaError(f"opened: not a vsource in this circuit: {', '.join(missing)}")
         return out
+
+    #: a side whose DC conductance is below this share of the other
+    #: side's is the amplifier's input
+    INPUT_SIDE_RATIO = 1e-3
+
+    def _input_side(self, p) -> str:
+        """The net of a probe vsource to hold at signal ground when it
+        is cut: the amplifier's input. At DC nothing conducts into an
+        input, a gate, while the side the output drives carries the
+        output stage's conductances; so the side whose DC self-
+        conductance, the diagonal of the admittance matrix at s = 0, is
+        the smaller by INPUT_SIDE_RATIO is the input. The probe stamps
+        only its branch row and column, not that diagonal. When the two
+        sides cannot be told apart this way, the n side: the
+        convention of a probe placed (output, input)."""
+        from .engine.mna import S
+
+        a, b = p.nodes
+        ground = set(self.flat.ground)
+        if a in ground or b in ground:
+            return b if a in ground else a
+        try:
+            system = build_mna(self.primitives, self.flat.ground, p.inst,
+                               self._alias)
+            subs = {sym: sp.Float(system.values[name])
+                    for name, sym in system.symbols.items()
+                    if system.values.get(name) is not None}
+
+            def g(node):
+                i = system.node_index[node]
+                v = system.A[i, i].xreplace(subs).xreplace({S: 0})
+                return abs(complex(v))
+
+            ga, gb = g(a), g(b)
+        except Exception:                        # noqa: BLE001
+            return b
+        if ga < self.INPUT_SIDE_RATIO * gb:
+            return a
+        return b
 
     def what_if(self, scale: dict | None = None, values: dict | None = None) -> "Analyzer":
         """A copy of this analyzer with some small-signal values
@@ -758,7 +801,8 @@ class Analyzer:
     def plan_keep(self, inp: str, out: str, budget_s: float,
                   metric: str = "complex", fmin: float | None = None,
                   fmax: float | None = None, max_keep: int = 16,
-                  max_terms: int | None = None, price=None):
+                  max_terms: int | None = None, price=None,
+                  ranked=None):
         """Pick the largest band-ranked keep-set whose estimated symbolic
         solve fits `budget_s` seconds: rank symbols by band_sensitivities(),
         add them most-impactful-first while the time estimate stays within
@@ -768,7 +812,7 @@ class Analyzer:
         from .analysis.estimate import plan_keep
 
         return plan_keep(self, inp, out, budget_s, metric, fmin, fmax,
-                         max_keep, max_terms, price=price)
+                         max_keep, max_terms, price=price, ranked=ranked)
 
     def time_constants(self, inp: str, out: str, *, budget: float = 0.05):
         """The time and transfer constants of tf(inp, out) as formulas:

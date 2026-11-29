@@ -940,7 +940,8 @@ def _exact_terms(analyzer, inp: str, out: str, keep) -> int:
 def plan_keep(analyzer, inp: str, out: str, budget_s: float,
               metric: str = "complex", fmin: float | None = None,
               fmax: float | None = None, max_keep: int = 16,
-              max_terms: int | None = None, price=None) -> KeepPlan:
+              max_terms: int | None = None, price=None,
+              ranked=None) -> KeepPlan:
     """Choose the largest band-ranked keep-set whose estimated symbolic
     solve fits `budget_s`. Ranks symbols by band_sensitivities(), then
     greedily adds them (most impactful first) while the estimate stays
@@ -958,10 +959,15 @@ def plan_keep(analyzer, inp: str, out: str, budget_s: float,
     hang sliders on. The estimator's term count for a hybrid solve is an
     upper bound, so when it passes the limit and the solve is cheap the
     planner solves and counts exactly; the count only grows as symbols
-    are added, so the first one past the limit ends the plan."""
-    ranked = [n for n, _ in
-              analyzer.band_sensitivities(inp, out, metric, fmin, fmax).ranking]
-    ranked = ranked[:max_keep]
+    are added, so the first one past the limit ends the plan.
+
+    `ranked` is the symbol order to plan from, when the caller ranked
+    under its own contract; by default the transfer's band
+    sensitivities."""
+    if ranked is None:
+        ranked = [n for n, _ in analyzer.band_sensitivities(
+            inp, out, metric, fmin, fmax).ranking]
+    ranked = list(ranked)[:max_keep]
 
     system = analyzer.system(inp)
     s_deg, t_det, spread = _probe(system)

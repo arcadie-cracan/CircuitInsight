@@ -950,11 +950,8 @@ class ReduceBenchMixin:
 
         # rank over the band the plot shows (see _rerank_for_z: the
         # feature-spanned default can collapse to a single resonance)
-        lo, hi = self.band_slider.values()
-        op = self._opened()
-        rank = ranker or (lambda: c.rank_symbols(inp, out,
-                                                 fmin=lo, fmax=hi,
-                                                 opened=op))
+        spec = self._rank_spec()
+        rank = ranker or (lambda: c.rank_keep(**spec))
 
         def guarded():
             # _run_bg drops a failure silently; the table must not wait

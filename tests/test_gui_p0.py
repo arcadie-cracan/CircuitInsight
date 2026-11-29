@@ -221,7 +221,11 @@ def test_named_stages_label_the_bar_of_a_lowest_order_solve(qapp, win):
     assert "CL removed" in log                    # ordinary notes are logged
     assert "phase: pruning reactances (at" in log
     assert "phase: combining (at" in log
-    assert "projected total" not in log           # no pursuit-based projection
+    # no pursuit-based projection: none before the solving stage. The
+    # solver's own projection after its evaluation may log or not, as
+    # the clock runs (CI logged one where this machine did not)
+    before = log.split("phase: solving")[0]
+    assert "projected total" not in before
     win._t0 = None
 
 

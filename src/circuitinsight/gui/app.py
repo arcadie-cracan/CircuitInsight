@@ -576,6 +576,11 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         self._rank_band_timer.setSingleShot(True)
         self._rank_band_timer.setInterval(700)
         self._rank_band_timer.timeout.connect(self._rerank_on_band)
+        # the ranking reads the strategy and its tolerances too: a
+        # change of either re-ranks on the same debounce
+        for spin in (self.mag_spin, self.phase_spin, self.strat_pm_spin,
+                     self.strat_gm_spin, self.strat_rej_spin):
+            spin.valueChanged.connect(self._schedule_rank)
         # the engine child's stderr goes to a file (host.py dup2);
         # this tail brings its warnings into the Log where they belong
         self._engine_log_timer = QTimer(self)
@@ -1144,6 +1149,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         self.devices.impedanceSeenRequested.connect(self._impedance_seen_by)
         self.probe_combo.currentTextChanged.connect(self._on_port_text)
         self.probe_combo.currentTextChanged.connect(self._suggest_gft_ref)
+        self.probe_combo.currentTextChanged.connect(self._schedule_rank)
         self.nets_tree.connectionActivated.connect(self._goto_instance)
 
         self.dev_tabs = QTabWidget()
@@ -1197,6 +1203,10 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         self.keep_tbl = QTableWidget(0, 5)
         self.keep_tbl.setHorizontalHeaderLabels(
             ["symbol", "dcOp", "score", "peaks", "LaTeX"])
+        self.keep_tbl.horizontalHeaderItem(2).setToolTip(
+            "The share of the allowed error a 1 % change of the symbol\n"
+            "spends, on the response the tool solves, under the strategy,\n"
+            "its tolerances and the band you chose")
         self.keep_tbl.horizontalHeader().setStretchLastSection(True)
         # three visible elements: the filter, the table with what the
         # next solve needs (tick, symbol, dcOp, score), the estimate.
@@ -1380,12 +1390,11 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             io = self._io()
         except Exception:
             io = None
-        # the ranking samples the band the PLOT shows -- without the
-        # bound the sampler spans only the reactive features, and a
-        # circuit whose features cluster at one resonance was scored
-        # at that single frequency (the DC plateau never sampled)
-        lo, hi = self.band_slider.values()
-        # read on the GUI thread: the rankers run in the background
+        # read on the GUI thread: the rankers run in the background.
+        # The ranking spans the chosen band on a log grid (_rank_spec):
+        # a sampler bound to the reactive features once scored a
+        # circuit whose features cluster at one resonance at that
+        # single frequency, the DC plateau never sampled
         op = self._opened()
         # resolve the target NOW, on the GUI thread: when Z cannot
         # rank (a port between two internal nets), the table falls
@@ -1399,17 +1408,20 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                 f"{desc} is not a ground-referenced port — the "
                 f"symbols table shows the {io[0]} → {io[1]} TRANSFER "
                 f"ranking, not Z's")
+            spec = self._rank_spec()
             self._rerank_after_rewrite(
                 f"ranking for {io[0]} → {io[1]} (transfer) …",
-                ranker=lambda: c.rank_symbols(*io, fmin=lo, fmax=hi,
-                                              opened=op),
+                ranker=lambda: c.rank_keep(**spec),
                 same_circuit=True)
             return
 
+        spec = {**self._rank_spec(), "zspec": t, "opened": op}
+        for k in ("inp", "out"):
+            spec.pop(k, None)
+
         def rank():
             try:
-                return c.rank_symbols_z(t, fmin=lo, fmax=hi,
-                                        opened=op)
+                return c.rank_keep(**spec)
             except Exception:                     # noqa: BLE001
                 return None
 
@@ -2510,10 +2522,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         # lumped c**) cannot survive; everything that does, does.
         if checked:
             try:
-                ranking = self.controller.rank_symbols(
-                    *self._io(), fmin=self.band_slider.values()[0],
-                    fmax=self.band_slider.values()[1],
-                    opened=self._opened())
+                ranking = self.controller.rank_keep(**self._rank_spec())
                 self._fill_keep_table(ranking, checked=checked)
             except Exception as exc:
                 self._set_strip(f"keep ticks could not be restored after "
@@ -2846,11 +2855,10 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                 self._refresh_matches_label()
                 self._surface_match_conflicts(baseline=self.result)
             op = self._opened()
+            ranking = c.rank_keep(**self._rank_spec())
             plan = c.suggest_keep(inp, out, self.budget_spin.value(),
-                                  probe=self._plan_probe(), opened=op)
-            lo, hi = self.band_slider.values()
-            ranking = c.rank_symbols(inp, out, fmin=lo, fmax=hi,
-                                     opened=op)
+                                  probe=self._plan_probe(), opened=op,
+                                  ranking=ranking)
             saved = self._restored_ticks(ranking, plan.keep)
             self._fill_keep_table(
                 ranking,
@@ -3016,15 +3024,15 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             # tool computes it without showing it
             baseline = getattr(self, "_first_light_result", None) \
                 or self.result
-            band = self.band_slider.values()
             probe = self._plan_probe()
             op = self._opened()
+            spec = self._rank_spec()
 
             def compute():
+                ranking = c.rank_keep(**spec)
                 plan = c.suggest_keep(inp, out, self.budget_spin.value(),
-                                      probe=probe, opened=op)
-                ranking = c.rank_symbols(inp, out, fmin=band[0],
-                                         fmax=band[1], opened=op)
+                                      probe=probe, opened=op,
+                                      ranking=ranking)
                 matched = None
                 if groups:
                     # the matched model's own first light: it warms the
@@ -3238,11 +3246,8 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
     def _rank(self):
         if self.controller is None:
             return
-        inp, out = self._io()
-        lo, hi = self.band_slider.values()
         try:
-            ranking = self.controller.rank_symbols(
-                inp, out, fmin=lo, fmax=hi, opened=self._opened())
+            ranking = self.controller.rank_keep(**self._rank_spec())
         except Exception as exc:
             QMessageBox.warning(self, "Rank failed", f"{type(exc).__name__}: {exc}")
             return
@@ -3274,13 +3279,11 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             self._fill_keep_table(ranking, checked=checked)
             self.statusBar().showMessage("ranked", 3000)
 
-        band = self.band_slider.values()
-        op = self._opened()
+        spec = self._rank_spec()
 
         def compute():
             try:
-                return c.rank_symbols(inp, out, fmin=band[0], fmax=band[1],
-                                      opened=op)
+                return c.rank_keep(**spec)
             except Exception as exc:
                 return exc
 
@@ -3325,7 +3328,9 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             sym = QTableWidgetItem(name)
             sym.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
             sym.setToolTip(f"{name}\n  dcOp: {opval or '—'}\n  score: "
-                           f"{score}\n  peaks: {peak or '—'}")
+                           f"{score} of the allowed error, spent by a "
+                           f"1 % change\n  moves the response most "
+                           f"{peak or '—'}")
             sym.setCheckState(Qt.Checked if name in checked else Qt.Unchecked)
             ro = Qt.ItemIsEnabled | Qt.ItemIsSelectable
             info = [QTableWidgetItem(opval), QTableWidgetItem(score),
@@ -3646,13 +3651,14 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         inp, out = self._io()
         probe = self._plan_probe()
         op = self._opened()
+        order = list(getattr(self, "_last_ranking", None) or ()) or None
         before = set(getattr(self, "_auto_ticks", ()) or ())
         self._replanning = True
 
         def compute():
             try:
                 return c.suggest_keep(inp, out, budget, probe=probe,
-                                      opened=op)
+                                      opened=op, ranking=order)
             except Exception as exc:             # noqa: BLE001
                 return exc
 
@@ -3708,6 +3714,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         lowest = "lowest" in self.form_combo.currentText()
         op = self._opened()
         try:
+            ranking = self.controller.rank_keep(**self._rank_spec())
             if lowest:
                 fmin, fmax = self.band_slider.values()
                 # under the SAME contract the solve will run: the
@@ -3716,14 +3723,13 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                     inp, out, fmin=fmin, fmax=fmax,
                     tol_db=self.mag_spin.value(),
                     strategy=self._strategy(),
-                    strategy_opts=self._strategy_opts(), opened=op)
+                    strategy_opts=self._strategy_opts(), opened=op,
+                    ranking=ranking)
             else:
                 keep = list(self.controller.suggest_keep(
-                    inp, out, self.budget_spin.value(), opened=op).keep)
-            lo, hi = self.band_slider.values()
-            ranking = self.controller.rank_symbols(inp, out,
-                                                   fmin=lo, fmax=hi,
-                                                   opened=op)
+                    inp, out, self.budget_spin.value(),
+                    probe=self._plan_probe(), opened=op,
+                    ranking=ranking).keep)
         except Exception as exc:
             QMessageBox.warning(self, "Suggest failed", f"{type(exc).__name__}: {exc}")
             return
@@ -3879,6 +3885,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
     def _on_form_changed(self, form: str):
         self._lowest_default_ticks()
         self._refresh_form_ui()
+        self._schedule_rank()             # the form sets the band
         # the result on screen keeps its form until Solve: say so
         self._refresh_solve_hint()
 
@@ -4063,6 +4070,47 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
     def _on_strategy_changed(self):
         self._refresh_form_ui()
         self._cert_timer.start()
+        self._schedule_rank()
+
+    def _schedule_rank(self, *_):
+        """A change of what the ranking reads -- the form, the strategy,
+        its tolerances, the probe -- ranks the table again, on the band
+        slider's debounce. Ticks are kept; Suggest keep set plans anew."""
+        if self.controller is not None and \
+                getattr(self, "_keep_ranked", False):
+            self._rank_band_timer.start()
+
+    def _rank_spec(self) -> dict:
+        """What the keep table ranks, read on the GUI thread, as
+        rank_keep's arguments: the response the chosen tool solves --
+        the loop gain at the probe, the impedance, or the transfer with
+        the loop as the open box says -- priced by the chosen strategy
+        and its tolerances over the chosen band. Without a band on
+        screen, the Exact form, the slider's whole range."""
+        if self.band_row.isVisibleTo(self):
+            lo, hi = self.band_slider.values()
+        else:
+            lo, hi = self.band_slider.range()
+        spec = {"strategy": self._strategy(),
+                "strategy_opts": self._strategy_opts(),
+                "fmin": float(lo), "fmax": float(hi)}
+        mode = self.mode_combo.currentText()
+        probe = self.probe_combo.currentText()
+        if mode == "Loop gain" and probe:
+            spec["probe"] = probe
+            return spec
+        if mode == "Impedance" and self.controller is not None:
+            t = self._z_rank_target()
+            try:
+                ok = t is not None and self.controller.can_rank_z(t)
+            except Exception:                     # noqa: BLE001
+                ok = False
+            if ok:
+                spec.update(zspec=t, opened=self._opened())
+                return spec
+        inp, out = self._io()
+        spec.update(inp=inp, out=out, opened=self._opened())
+        return spec
 
     def _refresh_certificate(self):
         """The band's demand at the set tolerance, printed beside the

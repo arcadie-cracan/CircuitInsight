@@ -321,7 +321,10 @@ def _band_core(analyzer, inp: str, out: str, fmin, fmax,
         for name, x0, BP, BQ in params:
             Bx = BP + s * BQ
             Bxk = Bx.copy(); Bxk[:, col] = 0.0
-            atoms[name][j] = x0 * (np.trace(Mkinv @ Bxk) - np.trace(Minv @ Bx))
+            # tr(A B) as a sum of products, not a matrix product: n^2
+            # operations per symbol, not n^3
+            atoms[name][j] = x0 * (np.einsum("ij,ji->", Mkinv, Bxk)
+                                   - np.einsum("ij,ji->", Minv, Bx))
     stamps = {name: (x0, BP, BQ) for name, x0, BP, BQ in params}
     return dict(system=system, col=col, subs=subs, freqs=freqs, H=H,
                 atoms=atoms, names=names, poles=poles, zeros=zeros, valid=valid,
