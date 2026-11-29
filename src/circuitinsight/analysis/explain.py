@@ -1142,6 +1142,8 @@ def explain_loop_per_numeral_fast(system: MnaSystem, probe: str, keep,
 def _per_numeral_fast(system: MnaSystem, num, den, keep, expr, *,
                       top: int = 8, min_share: float = 0.02,
                       rel_tol: float = 1e-2,
+                      share_tol: float = 1e-3,
+                      strict_tol: float = 1e-6,
                       progress=None) -> list[NumeralStory]:
     """The float64 deep pass: same stories as explain_per_numeral at a
     measured ~20x (fc 5-keep: 108.6 s exact vs 5.5 s), imprecise but
@@ -1157,8 +1159,15 @@ def _per_numeral_fast(system: MnaSystem, num, den, keep, expr, *,
         classify which coefficients exist (kept-axis cancellation
         deposits real-valued noise into zero slots).
       * Each slot's kernel coefficient is cross-checked against the
-        exact one; a slot off by more than rel_tol is delivered with
-        approx=True instead of being silently wrong.
+        exact one; a slot off by more than rel_tol at every radius is
+        delivered with approx=True instead of being silently wrong.
+      * The coefficient does not vouch for the shares, so a slot is
+        trusted only when the shares of its two best radii agree within
+        share_tol, or, with one radius left, when its coefficient is
+        within strict_tol of exact. Measured 2026-11-29: on the Miller
+        transfer two radii disagreed on a share by 2e-3 under a
+        coefficient within 1 %, and on GitHub's runners a loop-gain
+        share read 1.5 % off, both trusted by the coefficient alone.
 
     Shares are kernel-ratio DC/C, so the arbitrary display scaling of
     `expr` (sp.cancel may divide a constant through) never enters.
@@ -1410,29 +1419,50 @@ def _per_numeral_fast(system: MnaSystem, num, den, keep, expr, *,
                  for part in anchor}
         aligned.append((C, DC, sigma))
 
+    def shares_at(C, DC, part, idx):
+        c_k = C[part][idx]
+        if c_k == 0:
+            return {}
+        return {p: float((system.values[p] * DC[part][p][idx] / c_k).real)
+                for p in pnames}
+
     stories = []
     for key, v_ex in sorted(exact.items(),
                             key=lambda kv: (kv[0][0], kv[0][-1])):
         part, idx = key[0], key[1:]
-        pick = None
+        # every radius's coefficient against the exact one, best first:
+        # the first radius within rel_tol was taken before, and a slot
+        # 0.5 % off was used where another radius had it exact
+        cands = []
         for C, DC, sigma in aligned:
-            c_k = C[part][idx]
-            if (sigma[part] != 0
-                    and abs(c_k / sigma[part] - v_ex)
-                    <= rel_tol * abs(v_ex)):
-                pick = (C, DC, True)
-                break
-        if pick is None:
-            pick = aligned[0][:2] + (False,)
-        C, DC, trusted = pick
-        c_k = C[part][idx]
-        contr = []
-        if c_k != 0:
-            for p in pnames:
-                share = (system.values[p] * DC[part][p][idx] / c_k).real
-                if abs(share) >= min_share:
-                    contr.append((p, float(share)))
-            contr.sort(key=lambda t2: -abs(t2[1]))
+            if sigma[part] == 0 or v_ex == 0:
+                continue
+            err = abs(C[part][idx] / sigma[part] - v_ex) / abs(v_ex)
+            cands.append((float(err), C, DC))
+        cands.sort(key=lambda t: t[0])
+        good = [c for c in cands if c[0] <= rel_tol]
+        if good:
+            _e0, C, DC = good[0]
+            shares = shares_at(C, DC, part, idx)
+            # the coefficient alone does not vouch for the shares: on
+            # GitHub's runners a coefficient within 1 % carried a share
+            # 1.5 % off, unflagged. Two radii are two independent
+            # samplings; their shares must agree. With one radius left,
+            # its coefficient must be close to exact.
+            if len(good) >= 2:
+                other = shares_at(good[1][1], good[1][2], part, idx)
+                gap = max((abs(v - other.get(p, 0.0))
+                           for p, v in shares.items()), default=0.0)
+                trusted = gap <= share_tol
+            else:
+                trusted = _e0 <= strict_tol
+        else:
+            C, DC = (cands[0][1], cands[0][2]) if cands \
+                else aligned[0][:2]
+            shares = shares_at(C, DC, part, idx)
+            trusted = False
+        contr = [(p, s) for p, s in shares.items() if abs(s) >= min_share]
+        contr.sort(key=lambda t2: -abs(t2[1]))
         stories.append(NumeralStory(
             part=part, k=int(idx[-1]),
             mono=mono_key({kept[i]: idx[i] for i in range(len(kept))}),

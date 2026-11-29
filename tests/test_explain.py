@@ -470,16 +470,18 @@ def test_loop_gain_per_numeral_is_exact_and_the_fast_pass_agrees():
     fast = explain_loop_per_numeral_fast(system, "IPRB0", keep, expr,
                                          min_share=0.0, top=1000)
     assert {(st.part, st.mono, st.k) for st in fast} == set(got)
-    # the fast pass is float64 and promises its slots within rel_tol,
-    # 1e-2: its shares agree with the exact ones to that, not to the
-    # last digits. With MKL they agreed to 1e-4; OpenBLAS picks its
-    # kernels by CPU, and on CI runners one share read 0.998 for 1.0
-    for st in fast:
-        assert not st.approx
+    # the fast pass is float64: it promises the shares of the slots it
+    # trusts, and flags the rest. On GitHub's runners, OpenBLAS on their
+    # CPUs, a share read 1.5 % off while its slot was trusted on the
+    # coefficient alone; a trusted slot's shares now agree between two
+    # radii within share_tol, 1e-3. Here, with MKL, nothing is flagged
+    trusted = [st for st in fast if not st.approx]
+    assert trusted
+    for st in trusted:
         es = dict(got[(st.part, st.mono, st.k)].contributors)
         for name, share in st.contributors:
             if abs(share) > 0.02:
-                assert share == pytest.approx(es[name], abs=1e-2)
+                assert share == pytest.approx(es[name], abs=2e-3)
 
 
 def test_session_resolves_the_numerals_of_a_lowest_order_loop_gain():

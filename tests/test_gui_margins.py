@@ -887,11 +887,14 @@ def test_a_root_below_the_floor_says_why_it_has_no_contributors(qapp):
         qapp.processEvents()
         assert w.ms_tree.topLevelItemCount() > 1
         w.ml_tbl.selectRow(k)
+        # read the status line before the event loop runs: a background
+        # re-plan of the ticks from the open can land and replace it
+        # (GitHub's Ubuntu runner, 0.8.1)
+        assert "no contributors computed" in w.statusBar().currentMessage()
         qapp.processEvents()
         assert w.ms_tree.topLevelItemCount() == 1
         text = w.ms_tree.topLevelItem(0).text(0)
         assert text.startswith("no contributors computed")
         assert "2° and 0.5 dB floors" in text
-        assert "no contributors computed" in w.statusBar().currentMessage()
     finally:
         w.close()
