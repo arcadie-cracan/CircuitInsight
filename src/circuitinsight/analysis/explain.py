@@ -1139,6 +1139,90 @@ def explain_loop_per_numeral_fast(system: MnaSystem, probe: str, keep,
                              progress=progress)
 
 
+def _common_shares_float(raw, parts, tol: float = 1e-4):
+    """_common_shares for float shares: the parameters whose share is
+    the same, within `tol`, in every numeral of `raw`. Empty unless the
+    numerals cover both polynomials, the condition under which a common
+    share cancels in the ratio. The tolerance sits above the float noise
+    of a confirmed share (measured 2e-6 on a loop gain) and far below
+    any share a designer reads."""
+    if not raw or not {"num", "den"} <= set(parts):
+        return set()
+    names = set().union(*raw)
+    out = set()
+    for p in names:
+        vals = [sh.get(p, 0.0) for sh in raw]
+        if max(vals) - min(vals) <= tol * max(1.0, max(map(abs, vals))):
+            out.add(p)
+    return out
+
+
+def _power_radii(exact, vscale, L) -> list:
+    """Circle radii aimed at each power of s: from the roots of the
+    displayed numerator and denominator at the operating point, the
+    geometric mean of each pair of consecutive root magnitudes, a decade
+    below the smallest and above the largest. Empty when no roots."""
+    import numpy as np
+
+    out = []
+    for part in ("num", "den"):
+        coef = np.zeros(L)
+        for key, v in exact.items():
+            if key[0] != part:
+                continue
+            idx = key[1:]
+            coef[idx[-1]] += v * float(np.prod(vscale ** np.array(idx[:-1])))
+        nz = np.flatnonzero(coef)
+        if len(nz) < 2:
+            continue
+        c = coef[: nz[-1] + 1]
+        lo = nz[0]
+        with np.errstate(all="ignore"):
+            roots = np.roots(c[lo:][::-1])
+        mags = np.sort(np.abs(roots[np.isfinite(roots)]))
+        mags = mags[mags > 0]
+        if not len(mags):
+            continue
+        out.append(mags[0] / 10.0)
+        out += [float(np.sqrt(a * b)) for a, b in zip(mags[:-1], mags[1:])]
+        out.append(mags[-1] * 10.0)
+    return sorted(r for r in out if np.isfinite(r) and r > 0)
+
+
+def _consensus_scale(Cp, exact, part, anchor, tol: float = 1e-6):
+    """The kernel's scale for one polynomial at one radius: the ratio
+    kernel/exact on which the most slots agree, within `tol`.
+
+    It was the ratio at the largest exact coefficient alone. A radius
+    rebuilds only a band of powers of s, and the largest coefficient can
+    lie outside it: on a twelve-letter loop gain the denominator's
+    anchor sat at s^2, rebuilt badly at every radius, and its error was
+    passed to every slot, so the s^0 and s^1 numerals the radius did
+    rebuild were all flagged (198 of 199). The slots a radius rebuilds
+    agree on one ratio; the ones it does not scatter. Ties go to the
+    anchor's cluster, then to the larger coefficients."""
+    import numpy as np
+
+    keys = [k for k in exact if k[0] == part and exact[k] != 0]
+    if not keys:
+        return Cp[anchor[1:]] / exact[anchor]
+    r = np.array([Cp[k[1:]] / exact[k] for k in keys])
+    w = np.array([abs(exact[k]) for k in keys])
+    ok = np.isfinite(r) & (r != 0)
+    if not ok.any():
+        return Cp[anchor[1:]] / exact[anchor]
+    rr, ww = r[ok], w[ok]
+    close = np.abs(rr[:, None] - rr[None, :]) <= tol * np.abs(rr[:, None])
+    count = close.sum(axis=1)
+    best = count.max()
+    pick = np.flatnonzero(count == best)
+    at = [i for i, k in enumerate(np.array(keys, dtype=object)[ok])
+          if tuple(k) == tuple(anchor)]
+    if at and at[0] in pick:
+        return rr[at[0]]
+    return rr[pick[np.argmax(ww[pick])]]
+
+
 def _per_numeral_fast(system: MnaSystem, num, den, keep, expr, *,
                       top: int = 8, min_share: float = 0.02,
                       rel_tol: float = 1e-2,
@@ -1274,7 +1358,14 @@ def _per_numeral_fast(system: MnaSystem, num, den, keep, expr, *,
     # is divided back out after reconstruction, losing nothing.
     vscale = np.array([float(system.values.get(nm, 1.0)) or 1.0
                        for nm in kept])
-    axes_pts = [np.arange(1, d + 2, dtype=float) for d in degs]
+    # each kept axis samples on a COMPLEX CIRCLE too, like s: its
+    # inverse Vandermonde is then a unitary DFT. Small integers 1..d+1
+    # were ill-conditioned per axis, and the conditioning compounds
+    # across axes -- measured on a twelve-letter loop gain: the best
+    # radius rebuilt s^0 and s^1 to 1e-3 only and no radius rebuilt the
+    # higher powers, so 198 of 199 numerals came back unconfirmed
+    axes_pts = [np.exp(2j * np.pi * np.arange(d + 1) / (d + 1))
+                for d in degs]
     shape_k = tuple(d + 1 for d in degs)
     grid_idx = np.array(list(itertools.product(
         *[range(d + 1) for d in degs])), dtype=int)
@@ -1283,9 +1374,9 @@ def _per_numeral_fast(system: MnaSystem, num, den, keep, expr, *,
                    for a in range(len(degs))], axis=1)
 
     def ev_chunk(terms, kvc):
-        acc = np.zeros(len(kvc))
+        acc = np.zeros(len(kvc), dtype=complex)
         for c, exps in terms:
-            t = np.full(len(kvc), c)
+            t = np.full(len(kvc), c, dtype=complex)
             for a, e in enumerate(exps):
                 if e:
                     t *= kvc[:, a] ** e
@@ -1311,10 +1402,8 @@ def _per_numeral_fast(system: MnaSystem, num, den, keep, expr, *,
         return sg, ld, inv
 
     CH = 64
-    rows = [np.array([[float(q.numerator) / float(q.denominator)
-                       for q in row]
-                      for row in _vinv_rows(
-                          [sp.Rational(int(v)) for v in pts])])
+    # inverse of V[j, m] = w^(j m) on the unit circle: w^(-j m) / (d+1)
+    rows = [np.conj(np.vander(pts, increasing=True)).T / len(pts)
             for pts in axes_pts]
 
     def sweep(radius, pass_ix, n_pass):
@@ -1332,8 +1421,8 @@ def _per_numeral_fast(system: MnaSystem, num, den, keep, expr, *,
             m = hi - lo
 
             def build(dsc):
-                M0 = np.zeros((m, n, n))
-                M1 = np.zeros((m, n, n))
+                M0 = np.zeros((m, n, n), dtype=complex)
+                M1 = np.zeros((m, n, n), dtype=complex)
                 for (i, j, t0, t1) in dsc:
                     if t0:
                         M0[:, i, j] = ev_chunk(t0, kvc)
@@ -1396,6 +1485,14 @@ def _per_numeral_fast(system: MnaSystem, num, den, keep, expr, *,
     # Three radii two decades apart cover the spread; a slot is trusted
     # when ANY radius reproduces its exact coefficient.
     radii = [base_s0, base_s0 * 1e-2, base_s0 * 1e2]
+    # ... and one circle aimed at each power of s: the s^k term
+    # dominates between the k-th and (k+1)-th root magnitudes, so a
+    # radius at their geometric mean rebuilds that power's numerals.
+    # The three fixed radii left every s^2..s^4 numeral of a twelve-
+    # letter loop gain unconfirmed (127 of 199)
+    for r_ in _power_radii(exact, vscale, L):
+        if all(abs(np.log10(r_ / q)) > 0.3 for q in radii):
+            radii.append(r_)
     passes = []
     for ix, base_r in enumerate(radii):
         for r_ in (base_r, base_r * 1.37):    # dodge singular circles
@@ -1415,7 +1512,8 @@ def _per_numeral_fast(system: MnaSystem, num, den, keep, expr, *,
             anchor[part] = key
     aligned = []
     for C, DC in passes:
-        sigma = {part: C[part][anchor[part][1:]] / exact[anchor[part]]
+        sigma = {part: _consensus_scale(C[part], exact, part,
+                                        anchor[part])
                  for part in anchor}
         aligned.append((C, DC, sigma))
 
@@ -1426,7 +1524,7 @@ def _per_numeral_fast(system: MnaSystem, num, den, keep, expr, *,
         return {p: float((system.values[p] * DC[part][p][idx] / c_k).real)
                 for p in pnames}
 
-    stories = []
+    rows = []
     for key, v_ex in sorted(exact.items(),
                             key=lambda kv: (kv[0][0], kv[0][-1])):
         part, idx = key[0], key[1:]
@@ -1461,7 +1559,21 @@ def _per_numeral_fast(system: MnaSystem, num, den, keep, expr, *,
                 else aligned[0][:2]
             shares = shares_at(C, DC, part, idx)
             trusted = False
-        contr = [(p, s) for p, s in shares.items() if abs(s) >= min_share]
+        rows.append((part, idx, v_ex, shares, trusted))
+    # a parameter with the same share in every numeral of both
+    # polynomials multiplies num and den alike and leaves the ratio
+    # unchanged: the exact passes drop it (_common_shares), and this
+    # one gave it to every numeral instead -- measured: the tail gm_MN2
+    # at +99.5 % on each denominator s^0 numeral of a loop gain, where
+    # the exact pass has none. Judged on the confirmed numerals, which
+    # must cover both polynomials, within a float tolerance
+    common = _common_shares_float(
+        [sh for part, _i, _v, sh, ok in rows if ok],
+        {part for part, _i, _v, _sh, ok in rows if ok})
+    stories = []
+    for part, idx, v_ex, shares, trusted in rows:
+        contr = [(p, s) for p, s in shares.items()
+                 if p not in common and abs(s) >= min_share]
         contr.sort(key=lambda t2: -abs(t2[1]))
         stories.append(NumeralStory(
             part=part, k=int(idx[-1]),

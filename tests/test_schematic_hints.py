@@ -627,3 +627,42 @@ def test_rotated_label_reads_along_its_wire():
                                   "alphabetic", -90.0)
     assert (fx1 - fx0) > (fy1 - fy0)
     assert (ry1 - ry0) > (rx1 - rx0)
+
+
+@needs_lib
+def test_ports_draw_their_bodies_away_from_the_wire():
+    """Cadence draws the iopin like the ipin, its body on the far side of
+    its connection: at R0 the body lies left of the origin and the wire
+    leaves to the right. The library's pin-ixo.svg has its terminal on
+    the left, like pin-out.svg, so unmirrored it drew the vdd and vss
+    ports over their own wires (field report on tb_ota2s_stb)."""
+    import json
+
+    from circuitinsight.schematic import SymbolLibrary, compose, page
+
+    fx = FIX / "spectre" / "miller"
+    h = load_hints(fx / "tb_ota2s_stb.hints.json")
+    cin = json.loads((fx / "tb_ota2s_stb.cin.json")
+                     .read_text(encoding="utf-8"))
+    cdef = cin["definitions"]["ota2s"]
+    dt = {i["name"]: (i["device_type"],
+                      (i.get("params") or {}).get("polarity"))
+          for i in cdef["instances"] if "device_type" in i}
+    pg = page(h, "ota2s")
+    compose(pg, dt, SymbolLibrary(), subckts=frozenset(cin["definitions"]))
+    seen = set()
+    for inst in pg.instances:
+        if inst.cell not in ("iopin", "ipin", "opin") or inst.orient != "R0":
+            continue
+        ox, _ = compose.last_mm(inst.xy)
+        x0, _, x1, _ = compose.last_bodies[inst.name]
+        cx = (x0 + x1) / 2.0
+        if inst.cell == "opin":
+            assert cx > ox, f"{inst.name} (opin) body must lie right"
+        else:
+            assert cx < ox, f"{inst.name} ({inst.cell}) body must lie left"
+        seen.add(inst.cell)
+    assert {"iopin", "ipin", "opin"} <= seen
+    # composing again must not mirror twice: the hints stay untouched
+    assert all(i.m == ORIENTS[i.orient] for i in pg.instances
+               if i.cell == "iopin")

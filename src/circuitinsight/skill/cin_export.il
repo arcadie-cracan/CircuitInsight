@@ -45,10 +45,15 @@
 ;; entries: list(cellName device_type polarity_or_nil)
 ;; Defaults cover analogLib testbench macros that would otherwise be descended
 ;; into or misread (ideal_balun netlists as a transformer subckt; sp1tswitch is
-;; the 2-terminal spectre ideal switch).
+;; the 2-terminal spectre ideal switch). iprobe is the stb probe: its CDF
+;; names the spectre primitive "iprobe", which is no componentName above,
+;; and the loop-gain tools read it as the 0 V source it is to the netlist;
+;; its termOrder is the netlist order, first -> p (field case on IC25.1:
+;; IPRB0 left the export and the OP join refused the session).
 (setq CInDeviceOverrides
-  (list (list "ideal_balun" "balun"  nil)
-        (list "sp1tswitch"  "switch" nil)))
+  (list (list "ideal_balun" "balun"   nil)
+        (list "sp1tswitch"  "switch"  nil)
+        (list "iprobe"      "vsource" nil)))
 
 ;; ---------------------------------------------------------------- helpers
 

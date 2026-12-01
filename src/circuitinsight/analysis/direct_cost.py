@@ -39,9 +39,8 @@ and live in the one Calibration record beside the interpolation
 model's: built-in defaults, calibrate_direct() for a one-off
 measurement on two ladders (calibrate() runs it), and observe_direct()
 to learn from every real solve, which times its own phases
-(CramerJob.stats). Measured on an idle machine on the eleven solves of
-surveys/Hand analysis/synap/estimate_check.py, 68 to 129 000 terms:
-0.1 to 0.4 ms per entry term, 4 to 9 us per term in the ring on the
+(CramerJob.stats). Measured on an idle machine on eleven solves of
+68 to 129 000 terms: 0.1 to 0.4 ms per entry term, 4 to 9 us per term in the ring on the
 answers of more than a thousand terms, 0.35 to 0.45 us per product and
 unknown on the folded cascode, 0.9 to 1.8 us per term and factor in the
 hand-over; the calibration ladders give 0.36 us per minor and unknown.

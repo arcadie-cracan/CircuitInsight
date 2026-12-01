@@ -181,6 +181,136 @@ def _expr_terms(poly) -> int:
         return 1
     return len(coeffs[-1]) + sum(1 for c in coeffs[:-1] if c)
 
+def _numeral_tags(poly, part) -> dict:
+    """Float -> 'part:power:monomial' for the numerals of a Poly in s:
+    each numeral at its FINEST identity, the one the per-numeral pass
+    resolves; a kept-monomial-free coefficient's numerals carry mono
+    '1'. Floats are matched by VALUE (sympy Floats hash by value), so
+    the tags survive a factored rendering wherever it kept the rounded
+    coefficients intact."""
+    import sympy as sp
+
+    from ...analysis.explain import mono_key
+
+    tags = {}
+    for pw_s, coeff in poly.as_dict().items():
+        rc = sp.expand(round_expr(coeff))
+        for term in sp.Add.make_args(rc):
+            c, rest = term.as_coeff_Mul()
+            fl = ([c] if isinstance(c, sp.Float)
+                  else list(term.atoms(sp.Float)))
+            if not fl:
+                continue
+            pw = rest.as_powers_dict() if rest != 1 else {}
+            key = mono_key({str(y): int(e) for y, e in pw.items()
+                            if str(y) != "s"})
+            for fa in fl:
+                tags[fa] = f"{part}:{pw_s[0]}:{key}"
+    return tags
+
+
+def _edge_numerals(poly, part, edge) -> dict:
+    """Float -> tag for the numerals of a root formula a0/a1 (edge).
+
+    The formula is round_expr's form, scaled so one term reads 1, so
+    each numeral it shows is a numeral of a0 or a1 DIVIDED BY that
+    term's numeral (the normaliser). A numeral is matched to its own
+    one by its kept-letter product, not by value: a monomial of the
+    formula's numerator is one of a0's, of its denominator one of
+    a1's. The tag is 'own/over', own = part:k:monomial, over the
+    normaliser's; a value standing for several numerals (factoring
+    groups equal ones) lists them, 'own1|own2/over'. A formula with no
+    term reading 1 is scaled by a factor that is no numeral: its tags
+    carry no '/over'. round_expr cancels what a0 and a1 share; a
+    shared MONOMIAL (a kept gm in every term, field report: gm_MP1)
+    is put back on each formula term before the match. Empty when the
+    formula is still not a uniform rescale of a0 and a1 (a shared
+    polynomial factor was cancelled), so the line keeps its own tag."""
+    import sympy as sp
+
+    from ...analysis.explain import mono_key
+
+    def powers(rest):
+        pw = rest.as_powers_dict() if rest != 1 else {}
+        return {str(y): int(e) for y, e in pw.items() if str(y) != "s"}
+
+    coeffs = dict(poly.as_dict())
+    dval, dpow = {}, []                        # (k, mono) -> a_k numeral
+    for k in (0, 1):
+        for term in sp.Add.make_args(sp.expand(coeffs.get((k,), 0))):
+            c, rest = term.as_coeff_Mul()
+            if c != 0:
+                pw = powers(rest)
+                dval[(k, mono_key(pw))] = float(c)
+                dpow.append(pw)
+    if not dpow:
+        return {}
+    # the monomial every term of a0 and a1 shares: round_expr has
+    # cancelled it from the formula
+    common = {n: min(pw.get(n, 0) for pw in dpow) for n in dpow[0]}
+    common = {n: e for n, e in common.items() if e > 0}
+    shown = round_expr(edge, factored=True)
+    fn, fd = sp.fraction(sp.together(shown))
+    terms, unit = [], []                       # (k, mono, coeff)
+    for k, side in ((0, fn), (1, fd)):
+        for term in sp.Add.make_args(sp.expand(side)):
+            c, rest = term.as_coeff_Mul()
+            pw = powers(rest)
+            m = mono_key(pw)
+            if (k, m) not in dval:
+                pw = {n: pw.get(n, 0) + common.get(n, 0)
+                      for n in set(pw) | set(common)}
+                m = mono_key(pw)
+            if (k, m) not in dval or c == 0:
+                return {}
+            if (abs(abs(float(c)) - 1.0) < 1e-12
+                    and not isinstance(c, sp.Float)):
+                unit.append((k, m))
+            terms.append((k, m, c))
+    # the scale: the numeral of the term that reads 1, or, with no
+    # such term, a common factor with no numeral of its own (tagged
+    # without '/over': the hover gives the numerals' own shares)
+    unit.sort()
+    k0, m0, c0 = (unit[0] + (1,)) if unit else terms[0]
+    kappa = dval[(k0, m0)] / float(c0)
+    for k, m, c in terms:                      # one scale, or no match
+        if abs(dval[(k, m)] / float(c) / kappa - 1.0) > 5e-3:
+            return {}
+    over = "/" + f"{part}:{k0}:{m0}" if unit else ""
+    owns = {}
+    for k, m, c in terms:
+        if isinstance(c, sp.Float):
+            owns.setdefault(abs(c), []).append(f"{part}:{k}:{m}")
+    return {f: "|".join(sorted(v)) + over for f, v in owns.items()}
+
+
+def root_numeral_map(result) -> dict:
+    """{'p1': {Float: tag}, 'z1': {...}} -- each numeral of the root
+    formula lines tied to its own numeral of D(s) or N(s) (see
+    _edge_numerals). The Expression view tags with it and numeral_tips
+    writes the hovers for the same tags. Memoized per result."""
+    cache = getattr(result, "_root_numeral_cache", None)
+    if cache is not None:
+        return cache
+    out = {}
+    try:
+        if getattr(result, "simplified", False):
+            n, d = _num_den(result.tf)
+            for tag, poly, part in (("p1", d, "den"), ("z1", n, "num")):
+                edge = _edge_ratio(poly)
+                if edge is not None:
+                    m = _edge_numerals(poly, part, edge)
+                    if m:
+                        out[tag] = m
+    except Exception:                          # noqa: BLE001
+        out = {}
+    try:
+        object.__setattr__(result, "_root_numeral_cache", out)
+    except Exception:                          # noqa: BLE001
+        pass
+    return out
+
+
 def _raw_tf_lines(result, max_terms: int = 14, base: bool = True,
                   wrap: bool = False, aliases: dict | None = None):
     """H(s) = N(s)/D(s) with SYMBOLIC coefficients — the expanded textbook form
@@ -208,30 +338,7 @@ def _raw_tf_lines(result, max_terms: int = 14, base: bool = True,
     if len(sp.Add.make_args(ne)) + len(sp.Add.make_args(de)) > max_terms:
         return []                                     # too big -> numeric corners
 
-    def _term_tags(poly, part):
-        # each numeral tagged at its FINEST identity: part:power:monomial
-        # (the per-numeral pass resolves exactly this); numerals of a
-        # kept-monomial-free coefficient carry mono '1'. Floats are
-        # matched by VALUE (sympy Floats hash by value), so the tags
-        # survive the factored rendering wherever factoring kept the
-        # rounded coefficients intact.
-        from ...analysis.explain import mono_key
-
-        tags = {}
-        for powers, coeff in poly.as_dict().items():
-            rc = sp.expand(round_expr(coeff))
-            for term in sp.Add.make_args(rc):
-                c, rest = term.as_coeff_Mul()
-                fl = ([c] if isinstance(c, sp.Float)
-                      else list(term.atoms(sp.Float)))
-                if not fl:
-                    continue
-                pw = rest.as_powers_dict() if rest != 1 else {}
-                key = mono_key({str(y): int(e) for y, e in pw.items()
-                                if str(y) != "s"})
-                for fa in fl:
-                    tags[fa] = f"{part}:{powers[0]}:{key}"
-        return tags
+    _term_tags = _numeral_tags
 
     def _per_coeff_factored(poly, part):
         # factor each s-power coefficient separately so a conductance sum groups
@@ -327,6 +434,15 @@ def _expr_lines(result, base: bool = True, wrap: bool = False,
     head, hs, unit, dbu = _QTY_FORM.get(_result_qty(result),
                                         _QTY_FORM["AV"])
     from ...units import eng as _eng
+    from .report import mid_gain
+
+    # a band-pass result: the gain a designer quotes is the flat one in
+    # the band, a_m / b_m, not H(0) = 0 (analysis/flatgain.py)
+    fg = mid_gain(result)
+    gain_db = result.dc_gain_db
+    if fg is not None:
+        a0, gain_db = fg.value, fg.db
+        head = _MID_HEAD.get(_result_qty(result), r"A_{V,\mathrm{mid}}")
 
     raw = _eng(abs(float(a0)), unit, sig=4)
     num_s, _, unit_s = raw.rpartition("\u2009")
@@ -336,7 +452,15 @@ def _expr_lines(result, base: bool = True, wrap: bool = False,
               if unit_s else "")
     sign = "-" if float(a0) < 0 else ""
     numeric_a0 = (rf"{sign}{num_s}{unit_l}\quad"
-                  rf"({result.dc_gain_db:.2f}\,\mathrm{{{dbu}}})")
+                  rf"({gain_db:.2f}\,\mathrm{{{dbu}}})")
+    if fg is not None:
+        from ...units import eng as _e2
+
+        numeric_a0 += (r"\quad\text{mid-band, flat "
+                       + _e2(fg.f_lo, "Hz").replace("\u2009", " ")
+                       + " to "
+                       + _e2(fg.f_hi, "Hz").replace("\u2009", " ")
+                       + "}")
     if not math.isfinite(float(a0)):
         # Z_in ~ 1/(s C_gs): no s = 0 value, which printed as nan
         numeric_a0 = r"\text{no DC value}"
@@ -350,7 +474,8 @@ def _expr_lines(result, base: bool = True, wrap: bool = False,
     lines = []
     a0_sym = None
     try:
-        e = round_expr(_dc_ratio(result.tf), factored=True)
+        e = round_expr(_mid_ratio(result.tf, fg.m) if fg is not None
+                       else _dc_ratio(result.tf), factored=True)
         if e.free_symbols:
             a0_sym = latex_eng(e, base, wrap, aliases, num_tags="A0")
     except Exception:
@@ -362,8 +487,54 @@ def _expr_lines(result, base: bool = True, wrap: bool = False,
     else:
         lines.append((f"{head} = ", numeric_a0))
 
-    # When the expanded H(s) is compact -- the reduced / low-order solve -- show it
-    # with SYMBOLIC coefficients: that IS the textbook expression (paper eq. 4),
+    # Dominant pole/zero as closed-form s-plane ROOTS in rad/s (paper eq. 6). The
+    # root of a first-order edge is -a0/a1, so p1,z1 = -edge: an LHP pole comes out
+    # negative and an RHP zero positive, matching the factored corners and
+    # _fmt_root. Left in rad/s -- angular frequency is the natural home of an
+    # s-plane root and drops the 1/2pi clutter. SIMPLIFIED forms only
+    # (user decision 2026-08-29): there a0/a1 is the compact textbook
+    # formula where a kept capacitance reads as a letter; on the EXACT
+    # solve the same ratio is a wall of coefficient terms -- symbolic-
+    # looking noise below an already-complete factored form.
+    tf = result.tf
+    shown_symbolic = False
+    shown_roots = []                       # the root lines actually written
+    numerals = []
+    edge_pairs = (((r"p_1 = ", _num_den(tf)[1]),
+                   (r"z_1 = ", _num_den(tf)[0]))
+                  if getattr(result, "simplified", False) else ())
+    for label, poly in edge_pairs:
+        edge = _edge_ratio(poly)
+        if edge is None:
+            continue
+        e = round_expr(-edge, factored=True)         # -edge = s-plane root (rad/s)
+        if getattr(e, "free_symbols", set()):        # symbolic => worth showing
+            tag = "p1" if label.startswith(r"p_") else "z1"
+            # a numeral of a0 or a1 shown in the formula keeps its own
+            # identity in N or D, so the per-numeral pass reaches it
+            # here too, not only on the N(s), D(s) lines (field report:
+            # the deep pass changed nothing on a p1 hover)
+            own = (root_numeral_map(result).get(tag, {})
+                   if wrap else {})
+            lines.append((label, _root_tex(e, edge, tf, base, wrap, aliases,
+                                           (tag, own) if own else tag)))
+            check = _root_check_tex(tag, edge, tf)
+            if check:
+                lines.append(("", check))
+            shown_symbolic = True
+            shown_roots.append(label.split("=")[0].strip())
+            numerals += _numeral_units(e)
+    # the singularities come straight after the DC gain: they carry the
+    # designer's insight, the polynomials behind them less so (field
+    # request). Their units line follows them.
+    if shown_symbolic and numerals:
+        # what the numerals in the formulas are made of; each formula's
+        # value and its error are on the line under it
+        lines.append(("", _numerals_tex(numerals)))
+
+    # Then H(s). When the expanded H(s) is compact -- the reduced /
+    # low-order solve -- show it with SYMBOLIC coefficients: that IS the
+    # textbook expression (paper eq. 4),
     # g_m1(g_m5 - C_C s)/(C_C C_L s^2 + C_C g_m5 s + G_o1 G_o2). For the full solve
     # the expansion is a ratio of many-digit integers, so fall back to the
     # numeric-root factored corners instead.
@@ -377,32 +548,6 @@ def _expr_lines(result, base: bool = True, wrap: bool = False,
         lines += _wrapped_product("N(s) = ", zeros)
         lines += _wrapped_product("D(s) = ", poles)
 
-    # Dominant pole/zero as closed-form s-plane ROOTS in rad/s (paper eq. 6). The
-    # root of a first-order edge is -a0/a1, so p1,z1 = -edge: an LHP pole comes out
-    # negative and an RHP zero positive, matching the factored corners and
-    # _fmt_root. Left in rad/s -- angular frequency is the natural home of an
-    # s-plane root and drops the 1/2pi clutter. SIMPLIFIED forms only
-    # (user decision 2026-08-29): there a0/a1 is the compact textbook
-    # formula where a kept capacitance reads as a letter; on the EXACT
-    # solve the same ratio is a wall of coefficient terms -- symbolic-
-    # looking noise below an already-complete factored form.
-    tf = result.tf
-    shown_symbolic = False
-    numerals = []
-    edge_pairs = (((r"p_1 = ", _num_den(tf)[1]),
-                   (r"z_1 = ", _num_den(tf)[0]))
-                  if getattr(result, "simplified", False) else ())
-    for label, poly in edge_pairs:
-        edge = _edge_ratio(poly)
-        if edge is None:
-            continue
-        e = round_expr(-edge, factored=True)         # -edge = s-plane root (rad/s)
-        if getattr(e, "free_symbols", set()):        # symbolic => worth showing
-            tag = "p1" if label.startswith(r"p_") else "z1"
-            lines.append((label, _root_tex(e, edge, tf, base, wrap, aliases,
-                                           tag)))
-            shown_symbolic = True
-            numerals += _numeral_units(e)
     # the note says HOW the form was made: "N,D: exact symbolic" once
     # closed a pruned lowest-order form, and the copied LaTeX of a form
     # over its tolerance read as final
@@ -412,15 +557,45 @@ def _expr_lines(result, base: bool = True, wrap: bool = False,
                 else r"numeric\ corners")
         note = (r"\mathrm{N,D:\ " + (made + r",\ " if made else "")
                 + coef + r".}")
-        if shown_symbolic:
-            note += r"\quad p_1,z_1\mathrm{\ in\ rad/s.}"
         lines.append(("", note))
-        if numerals:
-            lines.append(("", _numerals_tex(numerals)))
         over = _over_tex(result)
         if over:
             lines.append(("", over))
     return _memo(lines)
+
+
+def _root_check_tex(tag: str, edge, tf) -> str:
+    """The frequency a p1 or z1 formula gives at the operating point,
+    beside the true lowest root of the displayed model, as the margin
+    equation sets its named formulas beside the exact PM:
+    f_p1 = |p_1|/2pi = 110 kHz, true 112 kHz (-1.5 %). Empty when the
+    formula or the model has no value to compare."""
+    import math
+
+    import numpy as np
+    import sympy as sp
+
+    from ...units import eng
+
+    try:
+        w = complex(sp.N((-edge).xreplace(tf._subs_map())))
+        roots = np.asarray(tf.poles() if tag == "p1" else tf.zeros(),
+                           complex)
+    except Exception:                             # noqa: BLE001
+        return ""
+    roots = roots[np.abs(roots) > 0]
+    if not roots.size or not math.isfinite(abs(w)) or w == 0:
+        return ""
+    f_formula = abs(w) / (2 * math.pi)
+    true = roots[np.argmin(np.abs(roots))]
+    f_true = float(abs(true))
+    err = f_formula / f_true - 1.0
+    sym = r"p_1" if tag == "p1" else r"z_1"
+    side = r",\ \mathrm{RHP}" if true.real > 0 else ""
+    return (rf"f_{{{tag[0]}1}} = \frac{{|{sym}|}}{{2\pi}} = "
+            rf"\text{{{eng(f_formula, 'Hz', sig=4)}}}\quad"
+            rf"\text{{true {eng(f_true, 'Hz', sig=4)}}}{side}"
+            rf"\ ({100 * err:+.1f}\,\%)")
 
 
 def _numeral_units(e) -> list:
@@ -508,6 +683,23 @@ def _num_den(tf):
     """(numerator, denominator) Polys in s of a TransferFunction."""
     return tf.num_den
 
+#: the in-band gain's symbol per quantity (the DC ones: _QTY_FORM)
+_MID_HEAD = {
+    "AV": r"A_{V,\mathrm{mid}}",
+    "AI": r"A_{I,\mathrm{mid}}",
+    "Z": r"Z_{\mathrm{mid}}",
+    "Y": r"Y_{\mathrm{mid}}",
+    "T": r"T_{\mathrm{mid}}",
+}
+
+
+def _mid_ratio(tf, m: int):
+    """The in-band gain a_m / b_m: the ratio of the s^m coefficients of
+    N and D, kept letters and all (analysis/flatgain.py)."""
+    n, d = tf.num_den
+    return n.as_dict().get((m,), 0) / d.as_dict().get((m,), 1)
+
+
 def _dc_ratio(tf):
     """H(0) as n(0)/d(0), for round_expr. tf.dc_gain() simplifies the same
     ratio, which was most of the time of a display; round_expr cancels it
@@ -568,7 +760,7 @@ def equivalent_lines(defs, base: bool = True, wrap: bool = False,
 
 def expr_katex(result, base: bool = True, aliases: dict | None = None,
                numerals: dict | None = None, numhint: str = "",
-               equivalents=None) -> dict:
+               equivalents=None, numticks: dict | None = None) -> dict:
     """Payload for the KaTeX web view: the readable expression lines with every
     device symbol identity-tagged (hover/click handles), plus the value map.
     ``numerals`` maps a numeral tag (num:k / den:k / A0 / p1 / z1) to its
@@ -582,17 +774,78 @@ def expr_katex(result, base: bool = True, aliases: dict | None = None,
     if equivalents:
         lines += [f"{label}{tex}" for label, tex in equivalent_lines(
             equivalents, base=base, wrap=True, aliases=aliases)]
-    return {"lines": lines, "values": expr_value_map(result),
-            "numerals": numerals or {}, "numhint": numhint}
+    from .format import katex_attr
 
-def numeral_tips(stories, deep=None, top: int = 5) -> dict:
+    # the table's keys spelled as the tags ride in the page
+    return {"lines": lines, "values": expr_value_map(result),
+            "numerals": {katex_attr(k): v
+                         for k, v in (numerals or {}).items()},
+            "numticks": {katex_attr(k): v
+                         for k, v in (numticks or {}).items()},
+            "numhint": numhint}
+
+def numeral_ticks(deep, result=None) -> dict:
+    """tag -> the parameter that makes up most of the numeral: the one a
+    tick turns into a letter, so the next solve writes the numeral in
+    symbols (field request: the 78.41 u of a p1 formula was mostly
+    gmbs_I0_MN0, found only by searching the list). For the numerals of
+    the N(s) and D(s) lines, part:k:monomial, and of the root formulas,
+    root_numeral_map's tags; a value standing for several numerals
+    takes the parameter largest across them."""
+    by = {f"{st.part}:{st.k}:{st.mono}": st for st in deep or []}
+
+    def top(keys, over=""):
+        """The largest share across `keys`; a root-formula numeral is a
+        ratio over the term shown as 1, `over`, so its shares are those
+        of each key minus over's, as the hover lists them. Raw shares
+        let a parameter common to both win, though it cancels: the
+        78.41 u of a p1 formula offered gm_I0_MP1 while its hover named
+        gmbs_I0_MN0 at +94 %."""
+        less = dict(by[over].contributors) if over in by else {}
+        acc: dict = {}
+        for k in keys:
+            st = by.get(k)
+            if st is None:
+                continue
+            own = dict(st.contributors)
+            for n in set(own) | set(less):
+                acc[n] = acc.get(n, 0.0) + abs(own.get(n, 0.0)
+                                               - less.get(n, 0.0))
+        acc = {n: v for n, v in acc.items() if v > 0}
+        return max(acc, key=acc.get) if acc else None
+
+    out = {}
+    for key in by:
+        name = top([key])
+        if name:
+            out[key] = name
+    if result is not None:
+        for tags in root_numeral_map(result).values():
+            for tag in set(tags.values()):
+                own, _, over = tag.partition("/")
+                name = top(own.split("|"), over)
+                if name:
+                    out[tag] = name
+    return out
+
+
+#: what a numeral's hover says about the click
+_TICK_NOTE = ("<br><b>Click</b> to tick {name}, the largest part of this "
+              "numeral; Solve again to make it a letter.")
+
+
+def numeral_tips(stories, deep=None, top: int = 5,
+                 result=None) -> dict:
     """tag -> hover text for the Expression view's numerals, from the
     Explain-the-numbers stories. Plain coefficients get their top
     shares; the displayed ratios (A0, p1, z1) get the DIFFERENCE
     attribution -- shares subtract in a ratio, so the common gm chain
     cancels and what remains is what shapes the numeral. `deep` adds
     the per-numeral stories (part:k:monomial tags), which resolve each
-    numeral individually."""
+    numeral individually. With `result`, each numeral of its p1 and z1
+    formulas gets its own hover too: the formula is scaled so one term
+    reads 1, so a numeral there is its N or D numeral over that term's,
+    and shares subtract (root_numeral_map)."""
     from ...analysis.explain import ratio_contributors
 
     def fmt(pairs):
@@ -603,20 +856,34 @@ def numeral_tips(stories, deep=None, top: int = 5) -> dict:
         tips[f"{st.part}:{st.k}"] = (f"<b>{st.part} s^{st.k}</b> — "
                                      + fmt(st.contributors))
     for st in deep or []:
-        m = "" if st.mono == "1" else f" · {st.mono}"
+        key = f"{st.part}:{st.k}:{st.mono}"
+        poly, sk, mtext = _numeral_words(key)
+        on = f" on {mtext}" if mtext else ""
         approx = getattr(st, "approx", False)
-        tail = ("<br>per-numeral, fast pass — unconfirmed (≈)"
-                if approx else "<br>per-numeral (exact for linear stamps)")
-        tips[f"{st.part}:{st.k}:{st.mono}"] = (
-            f"<b>{st.part} s^{st.k}{m}</b> — "
-            + ("≈ " if approx else "")
-            + (fmt(st.contributors) or "no collapsed contributor")
-            + tail)
+        notes = SHARE_NOTE + (f"<br>{UNCONFIRMED_NOTE}" if approx else "")
+        tips[key] = (f"<b>The numeral of {poly}'s {sk} term{on}</b> — "
+                     + (_share_list(st.contributors)
+                        or "no collapsed parameter moves it by 2 % or "
+                           "more")
+                     + (" <i>(unconfirmed)</i>" if approx else "")
+                     + f"<br><i>{notes}</i>")
+    if result is not None and deep:
+        tips.update(_root_numeral_tips(result, deep, fmt))
+    for tag, name in numeral_ticks(deep, result).items():
+        if tag in tips:
+            tips[tag] += _TICK_NOTE.format(name=name)
     ks = {p: sorted(st.k for st in stories if st.part == p)
           for p in ("num", "den")}
+    # a band-pass result's gain is the ratio of its s^m coefficients,
+    # not of its lowest ones (analysis/flatgain.py)
+    from .report import mid_gain
+
+    fg = mid_gain(result) if result is not None else None
+    gain = ((("num", fg.m), ("den", fg.m), "A mid") if fg is not None else
+            (("num", ks["num"][0]) if ks["num"] else None,
+             ("den", ks["den"][0]) if ks["den"] else None, "A0"))
     for tag, label, a, b in (
-        ("A0", "A0", ("num", ks["num"][0]) if ks["num"] else None,
-         ("den", ks["den"][0]) if ks["den"] else None),
+        ("A0", gain[2], gain[0], gain[1]),
         ("p1", "p1 (den ratio)",
          ("den", ks["den"][0]) if len(ks["den"]) > 1 else None,
          ("den", ks["den"][1]) if len(ks["den"]) > 1 else None),
@@ -627,8 +894,15 @@ def numeral_tips(stories, deep=None, top: int = 5) -> dict:
         if a is None or b is None:
             continue
         rc = ratio_contributors(stories, a, b, top=top)
-        if rc:
-            tips[tag] = (f"<b>{label}</b> — {fmt(rc)}"
+        if rc is not None:
+            # an EMPTY attribution is a finding: no collapsed parameter
+            # moves the ratio by 2 % per 1 %, the kept letters set it.
+            # Leaving it out showed the run-me prompt after the run
+            # (field report, 12 kept on tb_ota2s_stb)
+            found = (fmt(rc) if rc else
+                     "no collapsed parameter moves it by 2 % or more "
+                     "per 1 %: the kept letters set it")
+            tips[tag] = (f"<b>{label}</b> — {found}"
                          "<br>ratio attribution: common factors cancel")
             # the starred variant marks a line with SEVERAL numerals:
             # they share this line-level attribution, the split between
@@ -638,6 +912,145 @@ def numeral_tips(stories, deep=None, top: int = 5) -> dict:
                                  "attribution; the per-numeral split is "
                                  "not resolved</i>")
     return tips
+
+_SUP = str.maketrans("0123456789", "⁰¹²³⁴⁵⁶⁷⁸⁹")
+
+#: the reading key every per-numeral hover ends with
+SHARE_NOTE = ("A share is the change of this number per 1 % change of "
+              "the parameter.")
+#: and the one an unconfirmed share adds
+UNCONFIRMED_NOTE = ("Unconfirmed: the fast pass could not vouch for "
+                    "these shares, and the exact pass runs on its own "
+                    "only for a few kept letters; keep fewer letters "
+                    "to confirm them.")
+
+
+def _share_list(pairs, top: int = 5) -> str:
+    """'gm_MN2 −79 %, gmbs_MN0 +19 %' -- spaced percent, true minus."""
+    return ", ".join(f"{n} {d:+.0%}".replace("-", "−").replace("%", " %")
+                     for n, d in pairs[:top])
+
+
+def _numeral_words(key: str, drop: dict | None = None) -> tuple:
+    """('D(s)', 's¹', 'CL·gds_I0_MN0') for 'den:1:CL·gds_I0_MN0·gm_x',
+    with the letters in `drop` (a cancelled common monomial) removed
+    as the formula shows them; '' for the constant monomial."""
+    part, k, mono = key.split(":", 2)
+    poly = "D(s)" if part == "den" else "N(s)"
+    letters = [] if mono == "1" else mono.split("·")
+    if drop:
+        kept = []
+        for x in letters:
+            n, _, e = x.partition("^")
+            e = int(e or 1) - drop.get(n, 0)
+            if e > 0:
+                kept.append(n if e == 1 else f"{n}^{e}")
+        letters = kept
+    return poly, f"s{int(k)}".translate(_SUP), "·".join(letters)
+
+
+def _edge_common(poly) -> dict:
+    """The monomial every term of a0 and a1 shares, as {letter: power}:
+    what round_expr cancels from a root formula a0/a1."""
+    import sympy as sp
+
+    coeffs = dict(poly.as_dict())
+    pws = []
+    for k in (0, 1):
+        for term in sp.Add.make_args(sp.expand(coeffs.get((k,), 0))):
+            c, rest = term.as_coeff_Mul()
+            if c != 0:
+                pw = rest.as_powers_dict() if rest != 1 else {}
+                pws.append({str(y): int(e) for y, e in pw.items()
+                            if str(y) != "s"})
+    if not pws:
+        return {}
+    common = {n: min(pw.get(n, 0) for pw in pws) for n in pws[0]}
+    return {n: e for n, e in common.items() if e > 0}
+
+
+def _root_numeral_tips(result, deep, fmt) -> dict:
+    """tag -> hover for the root-formula numerals root_numeral_map
+    tags, in plain words: the value; which numerals of D(s) or N(s) it
+    stands for, each on its product of kept letters as the formula
+    shows it; each one's shares, minus those of the term the formula
+    shows as 1; then how to read a share. Every tag gets a hover once
+    the deep pass has run, and a numeral or scaling term with no story
+    of that name is said, not left to the run-me prompt."""
+    from ...units import eng
+
+    by = {f"{st.part}:{st.k}:{st.mono}": st for st in deep}
+    n_, d_ = _num_den(result.tf)
+    common = {"p1": _edge_common(d_), "z1": _edge_common(n_)}
+    out = {}
+    for line, tags in root_numeral_map(result).items():
+        drop = common.get(line) or {}
+        gone = ("·".join(n if e == 1 else f"{n}^{e}"
+                         for n, e in sorted(drop.items())))
+        value_of = {}
+        for f, tag in tags.items():
+            value_of.setdefault(tag, f)
+        for tag, f in value_of.items():
+            own, _, over = tag.partition("/")
+            keys = own.split("|")
+            B = dict(by[over].contributors) if over in by else {}
+            approx = any(getattr(by[k], "approx", False)
+                         for k in keys + [over] if k in by)
+            poly, sk, _ = _numeral_words(keys[0], drop)
+            many = len(keys) > 1
+            # numerals of several powers of s name the power per row
+            mixed = len({k.split(":")[1] for k in keys}) > 1
+            what = (f"{len(keys)} numerals of {poly} that round to the "
+                    "same value" if mixed else
+                    f"{len(keys)} numerals of {poly}'s {sk} term that "
+                    "round to the same value" if many else
+                    f"the numeral of {poly}'s {sk} term")
+            if over:
+                where = ("numerator" if over.split(":")[1] == "0"
+                         else "denominator")
+                _, _, otext = _numeral_words(over, drop)
+                what += (f", {'each ' if many else ''}divided by the "
+                         f"numeral of the {where} term"
+                         + (f" {otext}" if otext else "")
+                         + ", shown as 1")
+                if over not in by:
+                    what += (" (that term has no per-numeral story, so "
+                             "these are the numeral's own shares)")
+            else:
+                what += ("; the formula divides every numeral by one "
+                         "common factor, so compare the numerals with "
+                         "each other")
+            if gone:
+                what += f" ({gone} is cancelled from the formula)"
+            rows = []
+            for k in keys[:4]:
+                _, ks, mtext = _numeral_words(k, drop)
+                on = f"on {mtext}" if mtext else "the constant"
+                if mixed:
+                    on = f"{ks} term, {on}"
+                if k not in by:
+                    rows.append(f"• {on} — no per-numeral story of this "
+                                "name from the deep pass")
+                    continue
+                A = dict(by[k].contributors)
+                d = [(n, A.get(n, 0.0) - B.get(n, 0.0))
+                     for n in set(A) | set(B)]
+                d = [(n, v) for n, v in d if abs(v) >= 0.02]
+                d.sort(key=lambda t: -abs(t[1]))
+                un = (" <i>(unconfirmed)</i>"
+                      if getattr(by[k], "approx", False) else "")
+                rows.append(f"• {on} — "
+                            + (_share_list(d) or "no collapsed parameter "
+                               "moves it by 2 % or more")
+                            + un)
+            if len(keys) > 4:
+                rows.append(f"• and {len(keys) - 4} more of this value")
+            notes = SHARE_NOTE + (f"<br>{UNCONFIRMED_NOTE}" if approx
+                                  else "")
+            out[tag] = (f"<b>{eng(float(f), sig=4)}</b> — {what}.<br>"
+                        + "<br>".join(rows) + f"<br><i>{notes}</i>")
+    return out
+
 
 def for_paste(tex: str) -> str:
     """LaTeX as it goes into a document. The renderers on screen take

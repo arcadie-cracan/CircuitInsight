@@ -506,7 +506,8 @@ def test_explanations_are_gated_by_the_result(qapp, win):
         warnings.simplefilter("ignore", UserWarning)
         opened = win.solve_sync()
     assert opened.opened == "IPRB0"
-    assert win.a_explain.isEnabled() and win.a_explain_deep.isEnabled()
+    assert win.a_explain.isEnabled()
+    assert not hasattr(win, "a_explain_deep")      # one action now
     keep = opened.keep if isinstance(opened.keep, list) else []
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)

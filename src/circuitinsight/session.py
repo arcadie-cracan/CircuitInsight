@@ -122,6 +122,11 @@ class Result:
     # simplify/reduce band (for plot shading); None for plain solves
     band_fmin: float | None = None
     band_fmax: float | None = None
+    # the gain a designer quotes: the flat gain in the band
+    # (analysis/flatgain.py) -- kind 'dc' for a low-pass result,
+    # 'mid' where H(0) is zero or infinite or not where |H| is
+    # flat; None when nothing is flat in the plotted range
+    flat_gain: object = None
     # the band the budget was actually ENFORCED over: inside the chosen
     # band, the part where |H| stays within the enforcement window of its
     # peak. Recorded for the report and the tests; the GUI's tolerance
@@ -557,6 +562,9 @@ def _n_terms(tf) -> int:
     return sum(map(_poly_terms, tf.num_den)) if n is None else n
 
 
+
+
+from .analysis.flatgain import flat_gain_of  # noqa: E402
 
 
 def _numeric_dc(tf) -> complex:
@@ -1906,6 +1914,12 @@ class SessionController:
             keep=norm_keep_list(keep),
             qty=self._tf_quantity(inp, out),
             dc_gain=dc, dc_gain_db=dc_db,
+            # an impedance or admittance quotes its DC value whenever
+            # it is flat there
+            flat_gain=flat_gain_of(
+                tf, fmin, fmax,
+                dc_margin_db=(None if self._tf_quantity(inp, out)
+                              in ("Z", "Y") else 20.0)),
             poles_hz=poles, zeros_hz=zeros, n_terms=_n_terms(tf),
             freqs=freqs, h=h, h_ref=h_ref, ref_label=ref_label,
             warnings=warns, notes=notes, tf=tf,
@@ -2719,6 +2733,7 @@ class SessionController:
             keep=norm_keep_list(keep),
             qty="T",
             dc_gain=dc, dc_gain_db=dc_db,
+            flat_gain=flat_gain_of(T, float(freqs[0]), float(freqs[-1])),
             poles_hz=T.poles(), zeros_hz=T.zeros(), n_terms=_n_terms(T),
             freqs=freqs, h=h, h_ref=h_ref, ref_label=ref_label,
             warnings=warns, tf=T,
@@ -4510,6 +4525,58 @@ class SessionController:
     RANK_STEP = 0.01
     #: rank_keep's sample density over the band
     RANK_PER_DECADE = 12
+
+    def rank_singularities(self, *, inp: str | None = None,
+                           out: str | None = None, probe: str | None = None,
+                           zspec=None, strategy: str = "plain",
+                           strategy_opts: dict | None = None,
+                           fmin: float = 1.0, fmax: float = 1e10,
+                           opened=None, top: int = 6):
+        """The keep table's sections: the DC gain and each pole and zero
+        the band and the allowed error need, each with the parameters
+        that set it (analysis/singularities.py), lowest frequency first.
+
+        A numeric lowest-order solve under the same strategy, tolerances
+        and band as rank_keep finds the defining singularities; Explain
+        the numbers, on the model that solve kept, gives every
+        parameter's share in every coefficient, and a root's
+        log-sensitivity follows from those. Returns [Singularity], or []
+        for an impedance, which has no such reduction. Cached."""
+        if zspec is not None:
+            return []
+        opts = dict(strategy_opts or {})
+        key = self._key("singularities", inp, out, probe, strategy,
+                        tuple(sorted((k, repr(v)) for k, v in opts.items())),
+                        fmin, fmax, self._opened_key(opened), top)
+        if key in self._cache:
+            return self._cache[key]
+        from .analysis.singularities import singularity_sections
+
+        cap = opts.get("cap")
+        if probe:
+            r = self.loop_gain(probe, keep=[], form="lowest",
+                               strategy=strategy, strategy_opts=opts,
+                               band_fmin=fmin, band_fmax=fmax,
+                               max_elements=cap)
+            dc = "T0"
+        else:
+            r = self.reduce_solve(inp, out, [], strategy=strategy,
+                                  strategy_opts=opts, fmin=fmin, fmax=fmax,
+                                  max_elements=cap, opened=opened)
+            dc = "A0"
+        stories = self.explain_numerals(
+            r.inp, r.out, keep=[], zeroed=tuple(getattr(r, "zeroed", ())),
+            opened=None if probe else opened, top=10 ** 6, min_share=0.0)
+        # a band-pass result's gain section is its in-band gain
+        fg = getattr(r, "flat_gain", None)
+        mid = fg is not None and fg.kind == "mid"
+        out_ = singularity_sections(
+            stories, dc_label=(dc[0] + "_mid") if mid else dc, top=top,
+            gain_power=fg.m if mid else 0,
+            gain_note=("in-band gain, " + fg.describe().split(", ", 1)[1])
+            if mid else "")
+        self._cache[key] = out_
+        return out_
 
     def rank_keep(self, *, inp: str | None = None, out: str | None = None,
                   probe: str | None = None, zspec=None,

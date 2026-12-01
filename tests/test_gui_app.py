@@ -6,6 +6,7 @@ without a display and without the worker thread.
 """
 import os
 import time
+import re
 import warnings
 from pathlib import Path
 
@@ -174,7 +175,10 @@ def test_backend_selector_autoselects_and_overrides(qapp, tmp_path):
         # read THROUGH the session: in engine-process mode the global
         # lives in the child, where a GUI-side module read is blind
         assert win.controller.probe_backend() == "bot"
-        assert _wait_bg(qapp, lambda: "bot" in win.estimate_lbl.text()),             "the async estimate must name the forced backend"
+        # the backend is a detail: the line shows the time, the hover
+        # how the solve runs
+        assert _wait_bg(qapp, lambda: "bot" in (win.estimate_lbl.text()
+                                                + win.estimate_lbl.toolTip())),             "the async estimate must name the forced backend"
         win.backend_combo.setCurrentIndex(0)         # back to auto
         assert win.controller.probe_backend() is None
     finally:
@@ -1437,16 +1441,26 @@ def test_log_tab_records_the_run(qapp, tmp_path):
         win.close()
 
 
-def test_log_reports_phase_durations_and_a_breakdown(qapp, tmp_path):
+def test_log_reports_phase_durations_and_a_breakdown(qapp, tmp_path,
+                                                    monkeypatch):
     """Field report: the log gave phase ENTRY timestamps, so the reader
     had to subtract to see where the time went — and a solve that
     entered 'evaluating' twice (a backend fallback re-running the grid)
     hid that fact entirely. Each transition now states the finished
     phase's duration, and the closing lines give the breakdown with
-    repeat counts."""
-    import time as _t
+    repeat counts.
 
+    The clock is a fake one the test advances: on the real clock the
+    GUI work between two transitions (logging, the progress refresh)
+    could pass 50 ms on a loaded machine and turn 4.0s into 4.1s."""
+    import types
+
+    from circuitinsight.gui import jobs
     from circuitinsight.gui.app import MainWindow
+
+    clock = [1000.0]
+    monkeypatch.setattr(jobs, "time", types.SimpleNamespace(
+        monotonic=lambda: clock[0]))
 
     MainWindow.settings_path = str(tmp_path / "gui.ini")
     try:
@@ -1456,16 +1470,16 @@ def test_log_reports_phase_durations_and_a_breakdown(qapp, tmp_path):
     try:
         win._est_s = 10.0
         win._run_est = 10.0          # what _launch records
-        win._t0 = _t.monotonic()
+        win._t0 = clock[0]
         win._phase_totals, win._phase_runs = {}, {}
         win._phase, win._phase_t0 = None, None
 
         win._set_phase("evaluating", 1, 10)
-        win._phase_t0 -= 4.0                      # pretend 4 s elapsed
+        clock[0] += 4.0
         win._set_phase("reconstructing")
-        win._phase_t0 -= 2.0
+        clock[0] += 2.0
         win._set_phase("evaluating", 1, 10)       # the fallback re-run
-        win._phase_t0 -= 6.0
+        clock[0] += 6.0
         win._log_finish("DONE")
 
         txt = win.logview.toPlainText()
@@ -1473,7 +1487,7 @@ def test_log_reports_phase_durations_and_a_breakdown(qapp, tmp_path):
         assert "[reconstructing took 2.0s]" in txt
         assert "phases:" in txt
         assert "x2" in txt                        # evaluating ran twice
-        assert win._phase_totals["evaluating"] == pytest.approx(10.0, abs=0.5)
+        assert win._phase_totals["evaluating"] == pytest.approx(10.0)
         assert "%" in win._phase_breakdown()
     finally:
         win._t0 = None
@@ -3535,5 +3549,64 @@ def test_order_cap_spin_reaches_the_textbook_two_pole_form(qapp, tmp_path):
         # the textbook's
         assert "10^{" not in d and "10^{" not in labels["N(s) ="]
         assert any("reactance limit (2)" in x for x in r.details)
+    finally:
+        win.close()
+
+
+def test_an_unmodelled_estimate_shows_its_verdict_and_hovers_the_reasons(
+        qapp, tmp_path):
+    """An all-numeric loop gain is an unmodelled path, whose estimate
+    explains itself at length (s-degree, determinants, dimension, why
+    the count is not the cost). In the keep column that wrapped to four
+    lines and ran past the box on a Linux desktop (field report on
+    tb_ota2s_stb); the line shows the verdict, the hover the reasons."""
+    from circuitinsight.gui.app import MainWindow
+
+    MainWindow.settings_path = str(tmp_path / "s.ini")
+    win = MainWindow()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        win.open_session(str(MILLER / "tb_ota2s_stb.cin.json"),
+                         str(MILLER / "psf_stb"))
+    try:
+        win.mode_combo.setCurrentText("Loop gain")
+        assert _wait_bg(qapp, lambda: win.keep_tbl.rowCount() > 0,
+                        timeout=60)
+        win._clear_keep_ticks()
+        win._update_estimate()
+        assert _wait_bg(qapp, lambda: "not modelled"
+                        in win.estimate_lbl.text(), timeout=60)
+        text, tip = win.estimate_lbl.text(), win.estimate_lbl.toolTip()
+        shown = re.sub(r"<[^>]+>|&nbsp;", "", text)
+        assert "coefficient growth" not in shown and len(shown) < 64
+        assert "coefficient growth" in tip and tip.startswith("estimate:")
+        # the line folds: 'more' opens the full estimate in place,
+        # 'less' folds it again, and the choice holds
+        assert 'href="more"' in text
+        win.estimate_lbl.linkActivated.emit("more")
+        assert "coefficient growth" in win.estimate_lbl.text()
+        assert 'href="less"' in win.estimate_lbl.text()
+        win.estimate_lbl.linkActivated.emit("less")
+        assert "coefficient growth" not in win.estimate_lbl.text()
+    finally:
+        win.close()
+
+
+def test_the_estimate_line_and_the_progress_bar_fit_their_text(qapp):
+    """Field report, a Linux desktop: the estimate line under the symbol
+    list wrapped to three lines and ran past its box, and the progress
+    bar, 220 x 14 px, clipped 'evaluating 10752/279936 — 30s / ~144s'.
+    The line shows the time and the hover the rest; the bar is sized
+    from its font and writes the counts compactly."""
+    from circuitinsight.gui.app import MainWindow
+    from circuitinsight.gui.jobs import _compact
+
+    assert [_compact(n) for n in (980, 10752, 279936, 1234567)] ==         ["980", "10.8k", "280k", "1.2M"]
+    win = MainWindow()
+    try:
+        fm = win.progress.fontMetrics()
+        assert win.progress.maximumHeight() >= fm.height()
+        text = "evaluating 10.8k/280k — 30s / ~144s"
+        assert win.progress.minimumWidth() >= fm.horizontalAdvance(text)
     finally:
         win.close()

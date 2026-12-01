@@ -18,6 +18,19 @@ from PySide6.QtCore import QThread, QTimer, Signal
 from . import exprweb, view
 
 
+
+def _compact(n: int) -> str:
+    """A unit count short enough for the progress bar: 980, 10.8k,
+    280k, 1.2M."""
+    n = int(n)
+    if n < 1000:
+        return str(n)
+    for div, suf in ((1e6, "M"), (1e3, "k")):
+        if n >= div:
+            v = n / div
+            return (f"{v:.1f}" if v < 100 else f"{v:.0f}") + suf
+    return str(n)
+
 class _Cancelled(BaseException):
     """Raised inside the worker's progress callback to abandon a solve.
 
@@ -439,7 +452,7 @@ class JobRunnerMixin:
             return
         el = time.monotonic() - self._t0
         done, total = self._phase_units
-        units = f" {done}/{total}" if total else ""
+        units = (f" {_compact(done)}/{_compact(total)}" if total else "")
         live = self._live_est or self._run_est  # keep refinements across phases
         # the rate is this phase's: units done since it began over the
         # seconds since it began. el / fraction counted everything
@@ -475,6 +488,12 @@ class JobRunnerMixin:
             self.progress.setRange(0, 1000)
             self.progress.setValue(int(1000 * min(0.99, el / live)))
         self.progress.setFormat(f"{self._phase}{units} — {el:.0f}s{est}")
+        # the counts in full, where the bar shows them compact
+        self.progress.setToolTip(
+            f"{self._phase} {done} of {total} units — {el:.0f}s elapsed"
+            f"{est.replace(' / ', ', estimate ')}" if total else
+            f"{self._phase} — {el:.0f}s elapsed"
+            f"{est.replace(' / ', ', estimate ')}")
 
     def _on_progress(self, done, total):
         """Evaluation units completed. Queued from the worker thread, so this

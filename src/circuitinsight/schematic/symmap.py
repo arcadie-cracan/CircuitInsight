@@ -26,6 +26,10 @@ class SymbolSpec:
     #: PDK draws much smaller than the library, whose wires are then
     #: trimmed back to the anchors
     inline: bool = False
+    #: the library draws the glyph mirrored against the Cadence cell:
+    #: the composer mirrors it about its own vertical axis before the
+    #: instance's orientation, so the body sits where Virtuoso's does
+    mirror: bool = False
 
 
 _MOS_N = SymbolSpec("nmos-4t.svg", {"g": "G", "d": "D", "s": "S", "b": "B"})
@@ -76,7 +80,13 @@ CELL_SYMBOLS = {
     "vdd": SymbolSpec("vdd.svg", {"@origin": "1"}),
     "vss": SymbolSpec("vss.svg", {"@origin": "1"}),
     "gnd": SymbolSpec("gnd.svg", {"@origin": "1"}),
-    "iopin": SymbolSpec("pin-ixo.svg", {"@origin": "p"}),
+    # Cadence draws the iopin like the ipin, body on the far side
+    # of its connection from the wire (R0: body left of the
+    # origin); pin-ixo.svg has its terminal on the left, like
+    # pin-out.svg, so it is mirrored (field report: the vdd
+    # port drew its body over the wire)
+    "iopin": SymbolSpec("pin-ixo.svg", {"@origin": "p"},
+                        mirror=True),
     "ipin": SymbolSpec("pin-in.svg", {"@origin": "p"}),
     "opin": SymbolSpec("pin-out.svg", {"@origin": "p"}),
     "noConn": SymbolSpec("no-connect.svg", {"@origin": "1"}),

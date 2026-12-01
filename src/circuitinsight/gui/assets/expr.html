@@ -82,7 +82,13 @@
 "use strict";
 let VALUES = {};
 let NUMERALS = {};
+let NUMTICKS = {};
 let NUMHINT = "";
+/* true while numbers beside kept letters are not resolved yet: a click
+   on one then runs Explain the numbers (the hover says so) */
+let CANEXPLAIN = false;
+const EXPLAIN_NOTE = "<br><b>Click</b> to explain the numbers: every "
+  + "number of this expression resolved into its parts.";
 let bridge = null;
 if (typeof QWebChannel !== "undefined" && typeof qt !== "undefined"
     && qt.webChannelTransport) {
@@ -98,7 +104,9 @@ window.setTheme = function (name) {
 window.renderExpr = function (payload) {
   VALUES = payload.values || {};
   NUMERALS = payload.numerals || {};
+  NUMTICKS = payload.numticks || {};
   NUMHINT = payload.numhint || "";
+  CANEXPLAIN = !!payload.can_explain;
   const host = document.getElementById("expr");
   host.textContent = "";
   for (const l of payload.lines || []) {
@@ -193,11 +201,21 @@ document.addEventListener("mousemove", e => {
       if (parts.length === 3) {
         const coarse = NUMERALS[parts[0] + ":" + parts[1]];
         if (coarse !== undefined)
-          t = coarse + "<br><i>this numeral's own split: run Analysis "
-            + "→ Explain per numeral</i>";
+          t = coarse + "<br><i>this number's own split is not "
+            + "resolved yet</i>";
       }
     }
-    tip.innerHTML = t ?? NUMHINT;
+    /* a root-formula numeral that is also a numeral of N or D wears
+       both: its own story first, then the line's ratio attribution */
+    const line = el.dataset.line;
+    if (t === undefined && line !== undefined)
+      t = "<i>this number's own split is not resolved yet</i>";
+    if (line !== undefined && NUMERALS[line] !== undefined)
+      t = (t === undefined ? "" : t + "<hr>") + NUMERALS[line];
+    /* with the click on offer the hint need not name the menu too */
+    t = t ?? (CANEXPLAIN ? "collapsed operating-point products" : NUMHINT);
+    if (CANEXPLAIN && NUMTICKS[tag] === undefined) t += EXPLAIN_NOTE;
+    tip.innerHTML = t;
   }
   tip.style.opacity = 1;
   tip.style.left = (e.clientX + 12) + "px";
@@ -249,6 +267,22 @@ document.addEventListener("click", e => {
   }
   /* an f_p/f_z symbol: light the root (no scroll -- the reader is
      already at the definition) */
+  /* a numeral with a tick to offer: its largest part goes into the
+     keep table, so the next solve writes it in letters */
+  const tgt = e.target && e.target.closest ? e.target.closest("[data-num]")
+      : null;
+  const nu = tgt || numAt(e.clientX, e.clientY);
+  if (nu && NUMTICKS[nu.dataset.num] !== undefined) {
+    if (bridge && bridge.on_numeral_click)
+      bridge.on_numeral_click(nu.dataset.num);
+    return;
+  }
+  /* a number not resolved yet: the click is the command that resolves
+     every number (the hover says so) */
+  if (nu && CANEXPLAIN) {
+    if (bridge && bridge.on_explain_request) bridge.on_explain_request();
+    return;
+  }
   const fr = frootAt(e.clientX, e.clientY);
   if (fr) {
     if (bridge && bridge.on_froot_click)

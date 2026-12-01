@@ -40,6 +40,7 @@ _ADVISOR = {
     "rank_symbols_z", "order_certificate", "scan_ac_grounds",
     "scan_removals", "pole_attribution", "advise_split", "assess_probe",
     "match_conflicts", "suggest_matches", "preview_reduction",
+    "rank_singularities",
 }
 
 #: calls that change session state: the snapshot refreshes before the

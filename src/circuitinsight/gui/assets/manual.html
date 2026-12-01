@@ -177,7 +177,7 @@ and the loop probe and the suggested signal input by their roles. The answers of
 A formula keeps some coefficients as numerals, lumped values of the
 circuit; a <i>numerals</i> line gives each one's unit, found by balance
 against the symbols' units, so <code>19.82 p</code> in a pole reads as
-S&sup2;, a product of two conductances, and the pole checks in rad/s. Advisories about the circuit, such as two poles
+S&sup2;, a product of two conductances, and the pole checks in rad/s. Under each p<sub>1</sub> and z<sub>1</sub> formula stands the frequency it gives at the operating point, beside the true lowest root of the displayed model and the error between them, as the margin equation sets its named formulas beside the exact PM. Advisories about the circuit, such as two poles
 close together, are listed there as notes; the warning strip keeps only
 warnings about the result on screen. When the lowest pole has no formula
 of its own &ndash; it shares one polynomial with its neighbours, or is one
@@ -207,9 +207,8 @@ stays as you set it. With the box cleared the result is the closed
 loop's: on a unity-gain bench VIND&rarr;vout reads about &minus;6 dB,
 and the status line and the top of the Summary say <i>closed loop
 through IPRB0</i>. The simulator's AC curve belongs to the closed loop,
-so it is not overlaid on an open-loop result. Explain the numbers and
-Explain per numeral read the circuit the result was solved on, open or
-closed: on the Miller bench the open-loop A0 is owned by the gds of the
+so it is not overlaid on an open-loop result. Explain the numbers
+reads the circuit the result was solved on, open or closed: on the Miller bench the open-loop A0 is owned by the gds of the
 input pair, its load and the output stage. The symbol ranking, the
 default ticks and Suggest keep set read the same circuit as the solve,
 so with the loop open they name the output conductances that set the
@@ -573,6 +572,25 @@ While a new pair or band is ranked the old rows stay, grayed, and a
 Solve meanwhile keeps their ticks; a ranking that fails says so in the
 message strip and leaves the table as it was.</p>
 
+<p>The sort box above the list picks its order. <b>By singularity</b>,
+the default, lists the symbols by what they set: a quick numeric
+lowest-order solve, under the same band and allowed error, finds the
+DC gain and the poles and zeros the result needs, and each gets a
+section, the DC gain first and then the roots by frequency, headed by
+its frequency, a complex pair's damping, or RHP for a right-half-plane
+root. Under each heading are the parameters that set that singularity
+most; a symbol has one row, under the first section that names it, and
+a gray line where a later section names it too. A share is the
+singularity's movement per 1&nbsp;% change of the symbol, at the
+operating point: a root's movement follows from every parameter's
+share in every coefficient of N(s) and D(s). Hover a symbol for
+everything it sets; click a heading to fold it; the &#8635; button
+finds the sections again. The symbols no section names follow,
+by band sensitivity. <b>By sensitivity</b> is the band ranking alone:
+how much of the allowed error a 1&nbsp;% change spends over the band.
+<b>By device</b> groups each device's symbols, and <b>A&ndash;Z</b>
+sorts by name. The order is remembered.</p>
+
 <p><b>What the score means.</b> A symbol's score is the share of the
 allowed error that a 1&nbsp;% change of it spends, on the response the
 tool solves and under your own choices: the loop gain at the probe on
@@ -626,8 +644,8 @@ establishes which pole, verified by nudging the owner and re-rooting.
 question a simplified expression raises: what is inside a numeral such
 as the 4.8&times;10<sup>&minus;5</sup> multiplying a kept symbol? Every
 unkept parameter is substituted before the solve, so those numbers are
-sums of products whose names are gone; the advisor ranks them back per
-coefficient of N(s) and D(s), grouped by family &ndash; the gm chain
+sums of products whose names are gone; the advisor ranks them back,
+grouped by family &ndash; the gm chain
 that scales every term, then the gds pair or capacitance that actually
 sets the value. The Summary leads with the <b>ratio attribution</b>:
 a displayed numeral is always a ratio of two coefficients, and shares
@@ -639,13 +657,21 @@ the number rises 0.97&nbsp;% when gds_MP2 rises 1&nbsp;%. One term of
 a coefficient carries several parameters, so the shares overlap and
 need not add up to 100&nbsp;%. Shares are exact fractions for
 once-stamped parameters; the current keep set is excluded, since
-those are already letters. When a formula line carries SEVERAL
-numerals, their split is not resolvable at the operating point &ndash;
-<b>Analysis &rarr; Explain per numeral</b> runs the deep pass, a
-derivative sweep over the hybrid grid that resolves every collapsed
-numeral (coefficient of s<sup>k</sup> times each kept-letter monomial)
-individually. It costs a few multiples of the solve; afterwards each
-numeral's hover carries its own contributors. On a loop gain, Explain
+those are already letters. The shares of each whole coefficient are
+computed after every solve, in the background, so the hovers of the
+gain and root lines are ready without asking. With letters kept, a
+coefficient carries several numbers, one beside each product of kept
+letters, and Explain the numbers resolves every one of them on its own:
+a derivative sweep over the hybrid grid, a few times the solve's time
+(7&nbsp;s for the 194 numbers of the Miller OTA's loop gain with nine
+letters kept). Afterwards each number's hover carries its own
+contributors, and a click ticks its largest part. Without kept letters
+each coefficient is one number, and the coefficient shares already
+cover every number. That includes the
+numerals of the p<sub>1</sub> and z<sub>1</sub> formulas: a formula
+is scaled so one of its terms reads 1, so each numeral there is a
+numeral of D(s) or N(s) over that term's, and its hover gives the
+difference of the two, with the line's ratio attribution below. On a loop gain, Explain
 the numbers ranks the coefficients of the numerator and denominator of
 T(s); a lowest-order loop gain is explained on the model it was solved
 on, with the pruned reactances at zero, and so is the per-numeral
@@ -653,8 +679,19 @@ pass. Where the solve divides out a factor common to numerator and
 denominator, both explanations divide it out too. The per-numeral pass
 first runs in float64; numerals it cannot confirm are redone exactly
 when the kept symbols span at most 64 grid points, and otherwise stay
-marked with &asymp;.</li>
-<li><b>Expression</b> renders H(s) in publication form. Hover a symbol
+marked unconfirmed in their hover; keep fewer letters to confirm
+them. A hover gives the numeral in words, the polynomial, the power
+of s and the product of kept letters it multiplies, then its shares.</li>
+<li><b>Expression</b> renders H(s) in publication form, in the order
+a designer reads it: the DC gain, then the dominant pole and zero
+as formulas with their units, then H(s) as N(s)/D(s). The gain is the
+one a designer quotes, the flat gain in the band: for a low-pass
+result that is the DC gain, and for a band-pass one, whose H(0) is
+zero, it is the in-band gain A<sub>V,mid</sub>, the ratio of the
+coefficients of the power of s that dominates N(s) and D(s) where
+|H| is flat, with the range where it is flat. The Summary gives both,
+the status line the in-band one, and the gain hover and the gain
+section of the keep table attribute it. Hover a symbol
 for its operating-point value; click it to select it in the keep table.
 Hover a
 <i>numeral</i> for its ranked contributors once Explain the numbers

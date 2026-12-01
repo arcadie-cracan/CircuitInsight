@@ -22,7 +22,7 @@ import re
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from .hints import ORIENTS, FlatHints
+from .hints import _MY, _mul, ORIENTS, FlatHints
 from .symmap import (anchor_for, CELL_SYMBOLS, resolve, resolve_cell, resolve_device_cell, SymbolSpec, UNLABELLED_CELLS)
 
 CELL_GLYPHS = frozenset(CELL_SYMBOLS)
@@ -674,6 +674,9 @@ def compose(flat: FlatHints, devtypes: dict, lib: SymbolLibrary,
         spec = ((resolve_device_cell(inst.cell) or resolve(*dt)) if dt
                 else resolve_cell(inst.cell))
         sym = lib.load(spec.file) if spec else None
+        if spec is not None and spec.mirror:
+            # a copy: the hints are composed again on every redraw
+            inst = replace(inst, m=_mul(inst.m, _MY))
         placed.append((inst, sym, spec))
         if sym:
             bw = abs(inst.bbox[2] - inst.bbox[0])

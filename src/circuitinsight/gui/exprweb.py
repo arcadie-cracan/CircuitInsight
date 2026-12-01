@@ -40,6 +40,8 @@ if WEBENGINE:
         termClicked = Signal(str)      # a theta link in the PM sum
         frootClicked = Signal(str)     # an f_p/f_z symbol
         aggClicked = Signal(str)       # RIGHT-click on a G_eff/C_eff
+        numeralClicked = Signal(str)   # a numeral with a tick to offer
+        explainRequested = Signal()    # a number not resolved yet
 
         @Slot(str)
         def on_symbol_click(self, name: str) -> None:
@@ -52,6 +54,18 @@ if WEBENGINE:
         @Slot(str)
         def on_froot_click(self, name: str) -> None:
             self.frootClicked.emit(name)
+
+        @Slot(str)
+        def on_numeral_click(self, tag: str) -> None:
+            """A numeral whose largest part can be ticked: its tag, as
+            the payload's numticks keys spell it."""
+            self.numeralClicked.emit(tag)
+
+        @Slot()
+        def on_explain_request(self) -> None:
+            """A click on a number whose split is not resolved yet: run
+            Explain the numbers, which resolves every number."""
+            self.explainRequested.emit()
 
         @Slot(str)
         def on_agg_click(self, name: str) -> None:

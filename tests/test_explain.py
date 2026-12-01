@@ -543,3 +543,371 @@ def test_a_lowest_order_transfer_is_explained_on_its_pruned_model():
     assert deep and not any(s.approx for s in deep)
     for s in list(st) + list(deep):
         assert not set(r.zeroed) & set(dict(s.contributors))
+
+
+def test_the_pole_formula_numerals_reach_their_own_stories():
+    """The p1 line is round_expr's form, scaled so one term reads 1: each
+    numeral it shows is a numeral of D(s) over that term's. They were
+    tagged with the line alone, so the deep pass never reached them and
+    their hover read the same before and after it (field report on
+    tb_ota2s_stb). Now each is tagged with its own D numeral and the
+    normaliser's, and the hover subtracts their per-numeral shares."""
+    import re
+    import warnings
+
+    from circuitinsight.gui.view import expr_katex, numeral_tips
+    from circuitinsight.gui.view.simplify import root_numeral_map
+    from circuitinsight.gui.view.format import katex_attr
+    from circuitinsight.session import SessionController
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(FIX / "miller" / "tb_ota2s_stb.cin.json",
+                                   FIX / "miller" / "psf_stb")
+        r = c.loop_gain("IPRB0", keep=["gm_I0_MP2", "I0.Cc"],
+                        form="lowest", strategy="plain",
+                        strategy_opts={"gain_db": 1.0, "phase_deg": 10.0},
+                        band_fmin=1.0, band_fmax=1e6)
+        st = c.explain_numerals(r.inp, r.out, keep=r.keep, zeroed=r.zeroed)
+        deep = c.explain_per_numeral(r.inp, r.out, keep=r.keep,
+                                     zeroed=r.zeroed, fast=True)
+    tags = root_numeral_map(r).get("p1")
+    assert tags, "the p1 formula maps onto D(s) term by term"
+    for tag in tags.values():
+        own, _, over = tag.partition("/")
+        assert over.startswith("den:") and own.startswith("den:")
+
+    def p1_tags(pay):
+        line = next(ln for ln in pay["lines"] if ln.startswith("p_1"))
+        return re.findall(r"htmlData\{num=([^,}]*),line=p1\}", line)
+
+    # the page sees the tags and the table keys as the payload spells
+    # them (katex_attr), so the test reads the payload, not the tips
+    shown = p1_tags(expr_katex(r, numerals={}))
+    assert shown and set(shown) <= {katex_attr(t) for t in tags.values()}
+    # before the deep pass: only the line's ratio story exists, and the
+    # view nudges; after it every tagged numeral has its own hover
+    before = expr_katex(r, numerals=numeral_tips(st, result=r))
+    assert not set(shown) & set(before["numerals"])
+    after = expr_katex(r, numerals=numeral_tips(st, deep, result=r))
+    for t in shown:
+        assert "divided by the numeral of the" in after["numerals"][t]
+        assert "A share is the change of this number" in after["numerals"][t]
+    assert "p1" in after["numerals"]      # the line story stays underneath
+
+
+def test_every_numeral_tag_meets_its_hover_as_the_page_spells_it():
+    """KaTeX writes the middle dot of a monomial back as \\cdotp inside an
+    \\htmlData value, so a tag 'den:1:CL·gds' reached the page as
+    'den:1:CL\\cdotpgds' and missed its table entry: every per-numeral
+    hover of a multi-letter monomial showed the run-me prompt after the
+    deep pass (field report). Tags and keys are spelled KaTeX-safe;
+    after the deep pass every fine tag on every line has its hover."""
+    import re
+    import warnings
+
+    from circuitinsight.gui.view import expr_katex, numeral_tips
+    from circuitinsight.session import SessionController
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(FIX / "miller" / "tb_ota2s_stb.cin.json",
+                                   FIX / "miller" / "psf_stb")
+        r = c.loop_gain("IPRB0", keep=["gm_I0_MP2", "I0.Cc"],
+                        form="lowest", strategy="plain",
+                        strategy_opts={"gain_db": 1.0, "phase_deg": 10.0},
+                        band_fmin=1.0, band_fmax=1e6)
+        st = c.explain_numerals(r.inp, r.out, keep=r.keep, zeroed=r.zeroed)
+        deep = c.explain_per_numeral(r.inp, r.out, keep=r.keep,
+                                     zeroed=r.zeroed, fast=True)
+    pay = expr_katex(r, numerals=numeral_tips(st, deep, result=r))
+    tags = [t for ln in pay["lines"]
+            for t in re.findall(r"htmlData\{num=([^,}]*)", ln)]
+    fine = [t for t in tags if t.count(":") >= 2]
+    assert any("*" in t for t in fine), "a multi-letter monomial is tagged"
+    assert not any("·" in t or "~" in t for t in tags)
+    missing = [t for t in fine if t not in pay["numerals"]]
+    assert not missing, missing
+
+
+def test_katex_keeps_the_tag_spelling_the_view_uses():
+    """The assumption behind katex_attr, checked against the bundled
+    KaTeX itself where Node is installed: '·' is rewritten in a data
+    value, the '*', '|', '/', '^' and '_' the tags use are not."""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node is not installed")
+    import circuitinsight.gui as gui
+
+    lib = Path(gui.__file__).parent / "assets" / "katex" / "katex.min.js"
+    js = ("const k=require(process.argv[1]);const B=String.fromCharCode(92);"
+          "for(const t of process.argv.slice(2)){const h=k.renderToString("
+          "B+'htmlData{num='+t+',line=p1}{1}',{trust:true,strict:false});"
+          "console.log(h.match(/data-num=\"([^\"]*)\"/)[1]);}")
+    tags = ["den:1:CL*gds_I0_MN0|den:1:gm_x^2/den:0:1", "den:1:a·b"]
+    out = subprocess.run([node, "-e", js, str(lib), *tags],
+                         capture_output=True, text=True, check=True,
+                         encoding="utf-8").stdout.split("\n")
+    assert out[0] == tags[0]
+    assert out[1] != tags[1]               # why katex_attr exists
+
+
+def test_a_pole_formula_with_no_unit_term_still_gets_its_hovers(tmp_path):
+    """With the compensation pruned by the simulator (no OP data for Cc
+    and Rz, as on the field design), the p1 formula has no term reading
+    1: round_expr scaled it by a common factor that is no numeral.
+    Its numerals are still tied to their own D numerals and hover with
+    their own shares; a numeral whose story is missing is named in the
+    hover, never left to the run-me prompt after the deep pass."""
+    import re
+    import shutil
+    import warnings
+
+    from circuitinsight.gui.view import expr_katex, numeral_tips
+    from circuitinsight.gui.view.simplify import root_numeral_map
+    from circuitinsight.session import SessionController
+
+    src = FIX / "miller"
+    shutil.copy(src / "tb_ota2s_stb.cin.json", tmp_path)
+    shutil.copytree(src / "psf_stb", tmp_path / "psf_stb")
+    op = tmp_path / "psf_stb" / "dcOpInfo.info"
+    text = op.read_text()
+    for name in ("I0.Cc", "I0.Rz"):
+        text, n = re.subn(r'"%s" "\w+" \(\n.*?\) PROP\(\n.*?\n\)\n'
+                          % re.escape(name), "", text, flags=re.S)
+        assert n == 1
+    op.write_text(text)
+    keep = ["gm_I0_MN0", "gm_I0_MP2", "CL", "gds_I0_MN0", "gds_I0_MN3",
+            "cgs_I0_MP2", "cgd_I0_MP2", "gds_I0_MP2", "gds_I0_MP1",
+            "cdb_I0_MP1", "cgb_I0_MP2"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(tmp_path / "tb_ota2s_stb.cin.json",
+                                   tmp_path / "psf_stb")
+        r = c.loop_gain("IPRB0", keep=keep, form="lowest",
+                        strategy="plain",
+                        strategy_opts={"gain_db": 1.9, "phase_deg": 30.0},
+                        band_fmin=1.0, band_fmax=72.9e6, max_elements=6)
+        st = c.explain_numerals(r.inp, r.out, keep=r.keep, zeroed=r.zeroed)
+        deep = c.explain_per_numeral(r.inp, r.out, keep=r.keep,
+                                     zeroed=r.zeroed, fast=True)
+    tags = root_numeral_map(r).get("p1")
+    assert tags and not any("/" in t for t in tags.values())
+    tips = numeral_tips(st, deep, result=r)
+    for t in set(tags.values()):
+        assert "the formula divides every numeral" in tips[t]
+    # a story the deep pass did not deliver is named, not hidden
+    one = next(iter(tags.values())).split("|")[0]
+    thin = [s for s in deep if f"{s.part}:{s.k}:{s.mono}" != one]
+    gap = numeral_tips(st, thin, result=r)
+    hit = next(v for k, v in gap.items() if one in k.split("|"))
+    assert "no per-numeral story of this name" in hit
+    line = next(ln for ln in expr_katex(r, numerals=tips)["lines"]
+                if ln.startswith("p_1"))
+    assert ",line=p1}" in line
+
+
+def test_the_singularities_follow_the_dc_gain():
+    """Field request: the DC gain first, then the dominant pole and
+    zero formulas with their units, then the transfer function and its
+    numerator and denominator, which carry less designer insight."""
+    import warnings
+
+    from circuitinsight.gui.view.simplify import _expr_lines
+    from circuitinsight.session import SessionController
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(FIX / "miller" / "tb_ota2s_stb.cin.json",
+                                   FIX / "miller" / "psf_stb")
+        r = c.loop_gain("IPRB0", keep=["gm_I0_MP2", "I0.Cc"],
+                        form="lowest", strategy="plain",
+                        strategy_opts={"gain_db": 1.0, "phase_deg": 10.0},
+                        band_fmin=1.0, band_fmax=1e6)
+    labels = [lab.strip() for lab, _ in _expr_lines(r)]
+    texts = [tex for _, tex in _expr_lines(r)]
+    assert labels[0] == "T_0 ="
+    at = {lab: i for i, lab in enumerate(labels) if lab}
+    assert at["p_1 ="] < at["T(s) ="] < at["N(s) ="] < at["D(s) ="]
+    # each formula's value and error right under it, then the numerals'
+    # units, all before T(s)
+    assert texts[at["p_1 ="] + 1].startswith(r"f_{p1} =")
+    assert texts[at["z_1 ="] + 1].startswith(r"f_{z1} =")
+    units = at["z_1 ="] + 2
+    assert "numerals" in texts[units] and units < at["T(s) ="]
+    assert not any("rad/s" in t for t in texts)
+
+
+def test_a_shared_monomial_cancelled_from_the_pole_formula_still_maps():
+    """With a gm kept that multiplies every term of a0 and a1, the p1
+    formula cancels it and its terms no longer match D(s)'s one to one
+    (field report: gm_MP1 ticked on tb_ota2s_stb, and the p1 hover fell
+    back to the prompt). The shared monomial is put back before the
+    match, so each numeral still finds its own D numeral."""
+    import sympy as sp
+
+    from circuitinsight.gui.view.simplify import _edge_numerals, _edge_ratio
+
+    s, g, a, b, cl = sp.symbols("s gm_x gds_a gds_b CL")
+    f = sp.Float
+    d = sp.Poly(g * (f("2.5e-3") * a * b + f("1.0") * b ** 2)
+                + s * g * cl * (f("7.0e-6") * a + f("1.0") * b), s)
+    tags = _edge_numerals(d, "den", _edge_ratio(d))
+    assert tags, "the formula maps once the shared gm_x is put back"
+    for tag in tags.values():
+        own, _, over = tag.partition("/")
+        for key in own.split("|") + ([over] if over else []):
+            assert "gm_x" in key
+
+
+def test_an_empty_ratio_story_is_a_finding_not_a_prompt():
+    """When no collapsed parameter moves p1 by 2 % per 1 %, the line's
+    ratio story is empty. It was left out of the table, so the hover
+    asked to run Explain the numbers after it had run (field report,
+    12 kept). Now the hover says the kept letters set the pole."""
+    from types import SimpleNamespace as NS
+
+    from circuitinsight.gui.view import numeral_tips
+
+    stories = [NS(part="den", k=0, contributors=[("gds_z", 0.40)]),
+               NS(part="den", k=1, contributors=[("gds_z", 0.39)])]
+    tips = numeral_tips(stories)
+    assert "the kept letters set it" in tips["p1"]
+    assert "the kept letters set it" in tips["p1*"]
+
+
+def test_a_numeral_hover_reads_in_plain_words():
+    """Field request: the hover said 'den s^1 · CL·gds_I0_MN0·gm_I0_MP1
+    — ≈ gm_MN2 -79%', which a designer could not read. It now names the
+    polynomial and the power of s in words, the product of kept letters
+    as the formula shows it, marks an unconfirmed share as such, and
+    says how to read a share and how to confirm one."""
+    from types import SimpleNamespace as NS
+
+    from circuitinsight.gui.view import numeral_tips
+
+    deep = [NS(part="den", k=1, mono="CL·gds_a", value=1.0,
+               contributors=[("gm_b", -0.79), ("gmbs_c", 0.19)],
+               approx=True)]
+    tip = numeral_tips([], deep)["den:1:CL·gds_a"]
+    assert "The numeral of D(s)'s s¹ term on CL·gds_a" in tip
+    assert "gm_b −79 %" in tip and "gmbs_c +19 %" in tip
+    assert "(unconfirmed)" in tip and "keep fewer letters" in tip
+    assert "A share is the change of this number" in tip
+    assert "den s^" not in tip
+
+
+def test_the_fast_pass_confirms_a_loop_gain_and_agrees_with_exact(tmp_path):
+    """Field report: with Cc and Rz pruned by the simulator and many
+    letters kept, the fast pass left nearly every numeral unconfirmed
+    (358 of 364). Three causes, each fixed: the kept axes sampled at
+    small integers (ill-conditioned across many axes, now a complex
+    circle like s); one anchor per polynomial set the scale of a whole
+    radius, and the denominator's sat at a power that radius rebuilt
+    badly (now the ratio most slots agree on); and three fixed radii
+    missed the higher powers of s (now a radius aimed at each). It also
+    gave the tail gm_MN2, common to every numeral of both polynomials,
+    +99.5 % on each, where the exact pass drops a common share."""
+    import dataclasses
+    import re
+    import shutil
+    import warnings
+
+    from circuitinsight.analysis import explain as ex
+    from circuitinsight.analysis.loopgain import loop_gain, tian_linear
+    from circuitinsight.session import SessionController
+
+    src = FIX / "miller"
+    shutil.copy(src / "tb_ota2s_stb.cin.json", tmp_path)
+    shutil.copytree(src / "psf_stb", tmp_path / "psf_stb")
+    op = tmp_path / "psf_stb" / "dcOpInfo.info"
+    text = op.read_text()
+    for name in ("I0.Cc", "I0.Rz"):
+        text, n = re.subn(r'"%s" "\w+" \(\n.*?\) PROP\(\n.*?\n\)\n'
+                          % re.escape(name), "", text, flags=re.S)
+        assert n == 1
+    op.write_text(text)
+    keep = ["gm_I0_MN0", "gm_I0_MP2", "CL", "gds_I0_MN0", "gds_I0_MN3"]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(tmp_path / "tb_ota2s_stb.cin.json",
+                                   tmp_path / "psf_stb")
+        r = c.loop_gain("IPRB0", keep=keep, form="lowest",
+                        strategy="plain",
+                        strategy_opts={"gain_db": 1.9, "phase_deg": 30.0},
+                        band_fmin=1.0, band_fmax=72.9e6, max_elements=6)
+        sysm = c._analyzer_for(None).system("IPRB0")
+        vals = dict(sysm.values)
+        vals.update({n: 0.0 for n in r.zeroed if n in vals})
+        sysm = dataclasses.replace(sysm, values=vals)
+        expr = loop_gain(sysm, "IPRB0", list(r.keep)).expr
+        num, den = tian_linear(sysm, "IPRB0")
+        fast = ex.explain_loop_per_numeral_fast(
+            sysm, "IPRB0", list(r.keep), expr, top=1000, min_share=0.0)
+        exact = ex.explain_per_numeral_cancelled(
+            sysm, num, den, list(r.keep), expr, top=1000, min_share=0.0)
+    assert fast and not any(s.approx for s in fast)
+    want = {(s.part, s.k, s.mono): dict(s.contributors) for s in exact}
+    for s in fast:
+        got, ref = dict(s.contributors), want[(s.part, s.k, s.mono)]
+        assert "gm_MN2" not in got
+        for p in set(got) | set(ref):
+            assert abs(got.get(p, 0.0) - ref.get(p, 0.0)) < 1e-4, (s, p)
+
+
+def test_a_numeral_names_the_parameter_a_tick_turns_into_a_letter():
+    """Field request: the 78.41 u of a p1 formula was mostly
+    gmbs_I0_MN0, found only by searching the keep list. After the deep
+    pass every numeral's hover names its largest part and offers it as
+    a click, and the payload carries the map as the page spells the
+    tags."""
+    import warnings
+
+    from circuitinsight.gui.view import (expr_katex, numeral_ticks,
+                                         numeral_tips)
+    from circuitinsight.gui.view.format import katex_attr
+    from circuitinsight.session import SessionController
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(FIX / "miller" / "tb_ota2s_stb.cin.json",
+                                   FIX / "miller" / "psf_stb")
+        r = c.loop_gain("IPRB0", keep=["gm_I0_MP2", "I0.Cc"],
+                        form="lowest", strategy="plain",
+                        strategy_opts={"gain_db": 1.0, "phase_deg": 10.0},
+                        band_fmin=1.0, band_fmax=1e6)
+        st = c.explain_numerals(r.inp, r.out, keep=r.keep, zeroed=r.zeroed)
+        deep = c.explain_per_numeral(r.inp, r.out, keep=r.keep,
+                                     zeroed=r.zeroed, fast=True)
+    ticks = numeral_ticks(deep, result=r)
+    by = {f"{s.part}:{s.k}:{s.mono}": s for s in deep}
+    for key, s in by.items():
+        if s.contributors:
+            want = max(s.contributors, key=lambda t: abs(t[1]))[0]
+            assert ticks[key] == want
+            assert want not in r.keep            # a letter already is none
+    assert any("/" in t for t in ticks), "the root formulas offer ticks"
+    # a root-formula numeral is a ratio over the term shown as 1: its
+    # tick is the largest share of the ratio, the hover's first, never a
+    # parameter common to both that cancels in it
+    for tag, name in ticks.items():
+        own, _, over = tag.partition("/")
+        if not over:
+            continue
+        less = dict(by[over].contributors) if over in by else {}
+        acc = {}
+        for k in own.split("|"):
+            mine = dict(by[k].contributors) if k in by else {}
+            for n in set(mine) | set(less):
+                acc[n] = acc.get(n, 0.0) + abs(mine.get(n, 0.0)
+                                               - less.get(n, 0.0))
+        assert name == max(acc, key=acc.get), tag
+    tips = numeral_tips(st, deep, result=r)
+    some = next(t for t in ticks if t in tips)
+    assert f"to tick {ticks[some]}" in tips[some]
+    pay = expr_katex(r, numerals=tips, numticks=ticks)
+    assert set(pay["numticks"]) == {katex_attr(t) for t in ticks}
+

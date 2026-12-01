@@ -177,10 +177,64 @@ class ReduceBenchMixin:
 
     def _gate_explain_actions(self, r):
         ok, why = self.explain_gate(r)
-        for a, tip in ((self.a_explain, "Explain the numbers"),
-                       (self.a_explain_deep, "Explain per numeral")):
-            a.setEnabled(ok)
-            a.setToolTip(tip if ok else f"{tip}: {why}")
+        tip = getattr(self, "_explain_tip", None)
+        if tip is None:
+            tip = self._explain_tip = self.a_explain.toolTip()
+        self.a_explain.setEnabled(ok)
+        self.a_explain.setToolTip(tip if ok else
+                                  f"Explain the numbers: {why}")
+
+    def explain_all(self):
+        """Analysis → Explain the numbers, the one action: with letters
+        kept, every number beside them is resolved on its own (the
+        per-numeral pass, which also gives each whole coefficient's
+        shares); without, each coefficient is one number and the
+        coefficient pass is the whole answer."""
+        r = self.result
+        if self.controller is None or r is None:
+            return
+        keep = r.keep if isinstance(r.keep, list) else []
+        if keep:
+            self.explain_per_numeral()
+        else:
+            self.explain_numbers()
+
+    #: the coefficient pass runs after every solve, off the GUI thread,
+    #: so the gain and root lines' hovers are live without asking (0.1 s
+    #: on the Miller OTA); CIRCUITINSIGHT_AUTO_EXPLAIN=0 turns it off
+    auto_explain_default = True
+
+    def _auto_explain(self, result):
+        import os
+
+        if not (self.auto_explain_default and os.environ.get(
+                "CIRCUITINSIGHT_AUTO_EXPLAIN", "1") != "0"):
+            return
+        if self.controller is None or not self.explain_gate(result)[0]:
+            return
+        keep = result.keep if isinstance(result.keep, list) else []
+        kw = dict(keep=keep, zeroed=tuple(getattr(result, "zeroed", ())),
+                  opened=getattr(result, "opened", None))
+        c = self.controller
+        try:
+            if c.cached_numerals(result.inp, result.out, **kw):
+                return
+        except Exception:                         # noqa: BLE001
+            return
+
+        def compute():
+            try:
+                return c.explain_numerals(result.inp, result.out, **kw)
+            except Exception as exc:              # noqa: BLE001
+                return exc
+
+        def done(stories):
+            # only the result still on screen takes the new hovers
+            if (self.controller is c and self.result is result
+                    and not isinstance(stories, Exception)):
+                self._render_expr()
+
+        self._run_bg(compute, done)
 
     def _explain_refused(self) -> bool:
         ok, why = self.explain_gate(self.result)
@@ -255,6 +309,7 @@ class ReduceBenchMixin:
         return shown
 
     def _on_explain_deep_done(self, stories):
+        self._explained_for = self.result
         self._tick.stop()
         self._t0 = None
         self.progress.hide()
@@ -444,6 +499,7 @@ class ReduceBenchMixin:
 
     def _on_explain_done(self, payload):
         cur, stories = payload
+        self._explained_for = cur
         self._tick.stop()
         self._t0 = None
         self.progress.hide()
@@ -467,9 +523,12 @@ class ReduceBenchMixin:
                 self._summary_with_extras(cur, rep, eqs))
         self.tabs.setCurrentIndex(0)             # Summary
         self._render_expr()                      # numeral hovers go live
+        keep = cur.keep if isinstance(cur.keep, list) else []
+        why = ("" if keep else "; with no letters kept each coefficient "
+               "is one number, so this covers every number")
         self.statusBar().showMessage(
-            f"numbers explained: {len(stories)} coefficients (see Summary "
-            f"— and hover the numerals in the Expression tab)")
+            f"numbers explained: {len(stories)} coefficients{why} (see "
+            f"Summary — and hover the numbers in the Expression tab)")
 
     def _stories_text(self, stories) -> str:
         """The 'numbers, explained' summary block; composed by

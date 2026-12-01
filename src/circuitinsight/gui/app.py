@@ -28,7 +28,6 @@ from matplotlib.backends.backend_qtagg import (
 from matplotlib.figure import Figure
 
 from ..session import SessionController
-from ..units import db_str
 from . import devtree, exprweb, summaryweb, theme, view
 from .benches import (CompensateBenchMixin, GFTBenchMixin,
                       MarginsBenchMixin, ModesBenchMixin,
@@ -453,6 +452,10 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             try:
                 self.exprweb = exprweb.ExprWebView()
                 self.exprweb.bridge.symbolClicked.connect(self._select_keep_symbol)
+                self.exprweb.bridge.numeralClicked.connect(
+                    self._tick_from_numeral)
+                self.exprweb.bridge.explainRequested.connect(
+                    self.explain_all)
             except Exception:
                 self.exprweb = None            # broken GL/WebEngine -> fall back
         if self.exprweb is not None:
@@ -767,8 +770,16 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         # Solve progress lives in the status bar: a hybrid solve's cost IS the
         # grid, whose size is known up front, so this is real progress.
         self.progress = QProgressBar()
-        self.progress.setMaximumWidth(220)
-        self.progress.setMaximumHeight(14)
+        # sized from the font, not in pixels: 220 x 14 px fit Windows'
+        # fonts and clipped the text on a Linux desktop (field report)
+        fm = self.progress.fontMetrics()
+        self.progress.setMaximumHeight(fm.height() + 6)
+        self.progress.setMinimumWidth(
+            fm.horizontalAdvance("evaluating 999.9k/999.9k — 9999s / "
+                                 "~9999s") + 16)
+        self.progress.setMaximumWidth(
+            fm.horizontalAdvance("evaluating 999.9k/999.9k — 9999s / "
+                                 "~9999s (over)") + 24)
         self.progress.setTextVisible(True)
         self._tick.stop()
         self._t0 = None
@@ -987,21 +998,14 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         self.a_attr.triggered.connect(self.attribute_poles)
         self.a_explain = m_an.addAction("&Explain the numbers")
         self.a_explain.setToolTip(
-            "Which collapsed parameters carry each numeral of H(s) or "
-            "of the loop gain T(s): the "
-            "unkept symbols are substituted before the solve, so the "
-            "numbers in a simplified expression are sums of products "
-            "whose names are gone — this ranks them back, per "
-            "coefficient. Lands in the Summary.")
-        self.a_explain.triggered.connect(self.explain_numbers)
-        self.a_explain_deep = m_an.addAction("Explain per &numeral (deep)")
-        self.a_explain_deep.setToolTip(
-            "Resolve EACH collapsed numeral of the current symbolic "
-            "expression individually — a derivative sweep over the hybrid "
-            "grid separates the kept-monomials the operating-point sweep "
-            "cannot. Covers H(s) and the loop gain T(s). Costs a few "
-            "multiples of the solve; needs a keep set.")
-        self.a_explain_deep.triggered.connect(self.explain_per_numeral)
+            "Which parameters make up each number of H(s) or of the loop "
+            "gain T(s): the parameters not kept as letters were folded "
+            "into numbers by the solve, and this ranks them back, every "
+            "number on its own. The shares of each whole coefficient are "
+            "ready after every solve; this resolves each number beside "
+            "the kept letters too. Lands in the Summary and in the "
+            "Expression view's hovers.")
+        self.a_explain.triggered.connect(self.explain_all)
         m_an.addSeparator()
         self.a_declare_rr = m_an.addAction(
             "Use the AC analysis as the loop gain (return ra&tio)…")
@@ -1234,6 +1238,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         self.keep_tbl.setEditTriggers(QAbstractItemView.AllEditTriggers)
         self.keep_tbl.itemChanged.connect(self._on_keep_changed)
         self.keep_tbl.itemSelectionChanged.connect(self._on_keep_row_selected)
+        self.keep_tbl.itemClicked.connect(self._on_keep_clicked)
 
 
         self.keep_filter = QLineEdit()
@@ -1267,6 +1272,14 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         # the keep column's minimum width (~370 px). Let it take the
         # column's width and wrap instead of dictating it.
         self.estimate_lbl.setWordWrap(True)
+        # the line folds: the short verdict with a 'more' link, the full
+        # estimate (how the solve runs, its size, the backend) with a
+        # 'less' link; the choice holds across estimates
+        self._est_open = False
+        self._est_short = self._est_full = ""
+        self.estimate_lbl.setTextInteractionFlags(
+            Qt.LinksAccessibleByMouse)
+        self.estimate_lbl.linkActivated.connect(self._toggle_estimate)
         self.estimate_lbl.setMinimumWidth(1)
         self.estimate_lbl.setSizePolicy(QSizePolicy.Ignored,
                                         QSizePolicy.Preferred)
@@ -1353,12 +1366,49 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         clearb.setToolTip("Untick every symbol: the next solve is "
                           "numeric until you tick again")
         clearb.clicked.connect(self._clear_keep_ticks)
+        self._keep_sections, self._sections_key = None, None
+        self._folded_sections: set = set()
+        self.sort_combo = QComboBox()
+        self.sort_combo.addItems(list(self.KEEP_SORTS))
+        self.sort_combo.setToolTip(
+            "How the symbols are listed:\n"
+            "by singularity — what each sets: the DC gain, then each pole "
+            "and zero the band and the allowed error need (a quick "
+            "numeric lowest-order solve)\n"
+            "by sensitivity — how much of the allowed error a 1 % change "
+            "spends over the band\n"
+            "by device — the symbols of one device together\n"
+            "A–Z — by name")
+        # the suite reads the table by row index: it runs sorted by
+        # sensitivity (CIRCUITINSIGHT_KEEP_SECTIONS=0, conftest)
+        sort = (self.KEEP_SORTS[0] if self.keep_sections_default
+                and os.environ.get("CIRCUITINSIGHT_KEEP_SECTIONS", "1")
+                != "0" else self.KEEP_SORTS[1])
+        try:
+            v = self._settings().value("ui/keep_sort")
+            if v is not None and str(v) in self.KEEP_SORTS:
+                sort = str(v)
+        except Exception:                          # noqa: BLE001
+            pass
+        self.sort_combo.setCurrentText(sort)
+        self.sort_combo.currentTextChanged.connect(self._on_sort_changed)
+        refb = QPushButton("↻")
+        refb.setFlat(True)
+        refb.setToolTip("Find the singularities and who sets them again")
+        refb.clicked.connect(self._refresh_sections)
+        # two rows: one crowded row clipped and overlapped its widgets
+        # in a narrow column (field report)
+        orow = QHBoxLayout()
+        orow.addWidget(QLabel("order"))
+        orow.addWidget(self.sort_combo, 1)
+        orow.addWidget(refb)
         trow = QHBoxLayout()
         trow.addWidget(self.ticked_chk)
         trow.addStretch(1)
         trow.addWidget(clearb)
         v = QVBoxLayout()
         v.addWidget(self.keep_filter)
+        v.addLayout(orow)
         v.addLayout(trow)
         v.addWidget(self.keep_tbl, 1)
         v.addWidget(self.estimate_lbl)
@@ -1492,6 +1542,11 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
 
         it = self.keep_tbl.itemAt(pos)
         menu = QMenu(self)
+        first = (self.keep_tbl.item(it.row(), 0)
+                 if it is not None else None)
+        if first is not None and (first.data(Qt.UserRole) or ("sym",))[0] \
+                != "sym":
+            it = None                              # a section row
         if it is not None:
             row = it.row()
             name = self.keep_tbl.item(row, 0).text()
@@ -1775,11 +1830,38 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             self.statusBar().showMessage(
                 f"first light: {inp} → {out} numeric"
                 f"{f', the loop open at {opened}' if opened else ''}, "
-                f"{db_str(r.dc_gain_db)} — tick symbols and Solve to refine")
+                f"{view.gain_db_text(r)} — tick symbols and Solve to refine")
         else:
             self.statusBar().showMessage(
                 f"{mode}: pick a target and Solve — the plot fills with "
                 f"this tool's own result")
+
+    def _set_estimate_text(self, short: str, full: str) -> None:
+        """The estimate line, folded or open. A line with nothing
+        more to say is plain text."""
+        self._est_short, self._est_full = short, full
+        self._render_estimate()
+
+    def _render_estimate(self) -> None:
+        import html
+
+        short, full = self._est_short, self._est_full
+        if not full or full == short:
+            self.estimate_lbl.setText(short)
+            return
+        # the link wears the theme's info ink: Qt's default blue was
+        # hard to read on the dark theme (field report)
+        a = f'<a href="{{}}" style="color:{theme.INFO}">{{}}</a>'
+        if self._est_open:
+            self.estimate_lbl.setText(
+                f"{html.escape(full)} &nbsp;" + a.format("less", "less"))
+        else:
+            self.estimate_lbl.setText(
+                f"{html.escape(short)} &nbsp;" + a.format("more", "more"))
+
+    def _toggle_estimate(self, which: str = "") -> None:
+        self._est_open = which == "more" if which else not self._est_open
+        self._render_estimate()
 
     @staticmethod
     def _collapsible(box, body_layout, collapsed=False):
@@ -1826,11 +1908,35 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         text = text.strip().lower()
         only = getattr(self, "ticked_chk", None) is not None \
             and self.ticked_chk.isChecked()
+        folded = getattr(self, "_folded_sections", set())
+        head_row, head_label, head_any = None, None, False
+
+        def close_section():
+            if head_row is not None:
+                # a header shows unless a filter left it nothing to show
+                self.keep_tbl.setRowHidden(
+                    head_row, bool(text or only) and not head_any)
+
         for i in range(self.keep_tbl.rowCount()):
             it = self.keep_tbl.item(i, 0)
-            hide = (bool(text) and text not in it.text().lower()) \
-                or (only and it.checkState() != Qt.Checked)
-            self.keep_tbl.setRowHidden(i, hide)
+            if it is None:
+                continue
+            kind = it.data(Qt.UserRole)
+            if kind and kind[0] == "header":
+                close_section()
+                head_row, head_label, head_any = i, kind[1], False
+                continue
+            name = kind[1] if kind else it.text()
+            match = not text or text in name.lower()
+            if kind and kind[0] == "ref":
+                shown = match and not only
+            else:
+                shown = match and not (only and it.checkState()
+                                       != Qt.Checked)
+            head_any = head_any or shown
+            self.keep_tbl.setRowHidden(
+                i, not shown or (head_label in folded))
+        close_section()
         self._refresh_tick_count()
 
     def _refresh_tick_count(self):
@@ -1843,7 +1949,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         try:
             for i in range(self.keep_tbl.rowCount()):
                 it = self.keep_tbl.item(i, 0)
-                if it is not None:
+                if it is not None and it.flags() & Qt.ItemIsUserCheckable:
                     it.setCheckState(Qt.Unchecked)
         finally:
             self._filling = False
@@ -1875,7 +1981,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         except Exception:
             nkeep = "?"
         extra = (f"  PM {r.pm_deg:.1f}°" if r.pm_deg is not None
-                 else f"  {db_str(r.dc_gain_db, 1)}")
+                 else f"  {view.gain_db_text(r, 1)}")
         red = ("  [reduced]"
                if getattr(r, "circuit_state", "") == "reduced" else "")
         return f"{r.inp} → {r.out}  [keep {nkeep}]{extra}{red}"
@@ -3003,7 +3109,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                 self.statusBar().showMessage(
                     f"first light: {inp} → {out} numeric"
                     f"{f', the loop open at {opened}' if opened else ''}, "
-                    f"{db_str(r.dc_gain_db)} — matches and keep plan on "
+                    f"{view.gain_db_text(r)} — matches and keep plan on "
                     f"the way …")
             else:
                 self.statusBar().showMessage(
@@ -3306,6 +3412,8 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         rows = view.ranking_rows(ranking, values)
         checked = set(checked)
         grouped = self.group_chk.isChecked()
+        if self._keep_sort() == self.KEEP_SORTS[3] and not grouped:
+            rows = sorted(rows, key=lambda r: r[0].lower())
         if grouped:
             order = {}
             for name, *_ in rows:
@@ -3318,19 +3426,33 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         # how carried ticks stay findable.
         from PySide6.QtGui import QBrush, QColor
         tints = (QBrush(), QBrush(QColor(theme.WARN_TINT)))
-        self.keep_tbl.setRowCount(len(rows))
+        entries = self._keep_entries(rows, grouped)
+        sets = self._sets_by_symbol()
+        self.keep_tbl.clearSpans()
+        self.keep_tbl.setRowCount(len(entries))
         prev_dev, band = None, 0
-        for i, (name, opval, score, peak) in enumerate(rows):
+        ncol = self.keep_tbl.columnCount()
+        for i, ent in enumerate(entries):
+            if ent[0] != "sym":
+                self._put_section_row(i, ent, ncol)
+                continue
+            name, opval, score, peak = ent[1]
             if grouped:
                 dev = self._sym_device(name)
                 if dev != prev_dev:
                     band, prev_dev = 1 - band, dev
             sym = QTableWidgetItem(name)
+            sym.setData(Qt.UserRole, ("sym", name))
             sym.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+            sets_line = ""
+            if sets.get(name):
+                sets_line = "\n  sets: " + ", ".join(
+                    f"{lab} {v:+.0%}".replace("-", "−").replace("%", " %")
+                    for lab, v in sets[name])
             sym.setToolTip(f"{name}\n  dcOp: {opval or '—'}\n  score: "
                            f"{score} of the allowed error, spent by a "
                            f"1 % change\n  moves the response most "
-                           f"{peak or '—'}")
+                           f"{peak or '—'}{sets_line}")
             sym.setCheckState(Qt.Checked if name in checked else Qt.Unchecked)
             ro = Qt.ItemIsEnabled | Qt.ItemIsSelectable
             info = [QTableWidgetItem(opval), QTableWidgetItem(score),
@@ -3351,6 +3473,186 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         self._filling = False
         self._apply_keep_filter(self.keep_filter.text())
         self._update_estimate()
+        self._schedule_sections()
+
+    # ------------------------------------------------ singularity sections
+    #: the default of the 'by singularity' toggle (the environment can
+    #: turn it off: CIRCUITINSIGHT_KEEP_SECTIONS=0)
+    keep_sections_default = True
+
+    #: the keep table's orders; the first lists it by singularity
+    KEEP_SORTS = ("by singularity", "by sensitivity", "by device", "A–Z")
+
+    def _keep_sort(self) -> str:
+        box = getattr(self, "sort_combo", None)
+        return box.currentText() if box is not None else self.KEEP_SORTS[1]
+
+    def _sections_on(self) -> bool:
+        return self._keep_sort() == self.KEEP_SORTS[0]
+
+    def _sections_valid(self) -> bool:
+        return (self._sections_on() and bool(self._keep_sections)
+                and self._sections_key == self._sections_spec_key())
+
+    def _sections_spec_key(self):
+        try:
+            spec = self._rank_spec()
+        except Exception:                          # noqa: BLE001
+            return None
+        return repr(sorted((k, repr(v)) for k, v in spec.items()))
+
+    def _keep_entries(self, rows, grouped):
+        """The table's rows in order: ('sym', row) for a symbol, and,
+        by singularity, ('header', heading, label) before each section
+        and ('ref', name, where) for a symbol an earlier section holds.
+        Each symbol has ONE checkable row, under the first section that
+        names it, reading down from the DC gain through the roots in
+        frequency order; the rest of the symbols follow in rank order."""
+        if grouped or not self._sections_valid():
+            return [("sym", r) for r in rows]
+        by = {r[0]: r for r in rows}
+        placed, out = {}, []
+        for s in self._keep_sections:
+            members = [n for n, _v in s.contributors if n in by]
+            if not members:
+                continue
+            out.append(("header", s.heading(), s.label))
+            for n in members:
+                if n in placed:
+                    out.append(("ref", n, placed[n]))
+                else:
+                    placed[n] = s.label
+                    out.append(("sym", by[n]))
+        rest = [r for r in rows if r[0] not in placed]
+        if rest:
+            out.append(("header", "other symbols · by band sensitivity",
+                        "other"))
+            out += [("sym", r) for r in rest]
+        return out
+
+    def _sets_by_symbol(self) -> dict:
+        """name -> [(section label, share)] over every section."""
+        out: dict = {}
+        if not self._sections_valid():
+            return out
+        for s in self._keep_sections:
+            for n, v in s.contributors:
+                out.setdefault(n, []).append((s.label, v))
+        return out
+
+    def _put_section_row(self, i, ent, ncol):
+        from PySide6.QtGui import QBrush, QColor, QFont
+
+        if ent[0] == "header":
+            _k, heading, label = ent
+            folded = label in self._folded_sections
+            it = QTableWidgetItem(("▸ " if folded else "▾ ") + heading)
+            it.setData(Qt.UserRole, ("header", label))
+            f = QFont(it.font())
+            f.setBold(True)
+            it.setFont(f)
+            it.setBackground(QBrush(QColor(theme.WARN_TINT)))
+            it.setToolTip("Click to fold or unfold this section. The "
+                          "symbols below set this singularity most; a "
+                          "share is its movement per 1 % change of the "
+                          "symbol, at the operating point")
+        else:
+            _k, name, where = ent
+            it = QTableWidgetItem(f"   ↳ {name} · in {where}")
+            it.setData(Qt.UserRole, ("ref", name))
+            it.setForeground(QBrush(QColor(theme.MUTED)))
+            it.setToolTip(f"{name} also sets this singularity; its row "
+                          f"is under {where}")
+        it.setFlags(Qt.ItemIsEnabled)
+        self.keep_tbl.setItem(i, 0, it)
+        for j in range(1, ncol):
+            blank = QTableWidgetItem("")
+            blank.setFlags(Qt.ItemIsEnabled)
+            self.keep_tbl.setItem(i, j, blank)
+        if ncol > 1:
+            self.keep_tbl.setSpan(i, 0, 1, ncol)
+
+    def _schedule_sections(self, force: bool = False):
+        """Find the singularities and who sets them, off the GUI
+        thread, then lay the table out by them. A numeric lowest-order
+        solve, a few seconds; cached per configuration."""
+        if not self._sections_on() or self.controller is None:
+            return
+        key = self._sections_spec_key()
+        if key is None:
+            return
+        if not force and (self._sections_key == key
+                          or getattr(self, "_sections_pending", None)
+                          == key):
+            return
+        self._sections_pending = key
+        spec = self._rank_spec()
+        c = self.controller
+        self.statusBar().showMessage("finding the singularities and who "
+                                     "sets them …")
+
+        def compute():
+            try:
+                return c.rank_singularities(**spec)
+            except Exception as exc:               # noqa: BLE001
+                return exc
+
+        def done(secs):
+            if self._sections_pending == key:
+                self._sections_pending = None
+            if self.controller is not c or key != self._sections_spec_key():
+                return
+            if isinstance(secs, Exception):
+                self.log(f"singularity sections: {type(secs).__name__}: "
+                         f"{secs}")
+                self.statusBar().showMessage(
+                    "singularity sections unavailable — see the Log", 5000)
+                return
+            self._keep_sections, self._sections_key = secs, key
+            self.statusBar().showMessage(
+                f"{len(secs)} singularities: the symbols are listed by "
+                f"what they set", 5000)
+            if getattr(self, "_last_ranking", None):
+                self._fill_keep_table(self._last_ranking,
+                                      checked=self.checked_keep())
+
+        self._run_bg(compute, done)
+
+    def _on_sort_changed(self, text: str):
+        try:
+            self._settings().setValue("ui/keep_sort", text)
+        except Exception:                          # noqa: BLE001
+            pass
+        # 'by device' IS the device grouping, kept in step both ways
+        want = text == self.KEEP_SORTS[2]
+        if self.group_chk.isChecked() != want:
+            self.group_chk.blockSignals(True)
+            self.group_chk.setChecked(want)
+            self.group_chk.blockSignals(False)
+        if getattr(self, "_last_ranking", None):
+            self._fill_keep_table(self._last_ranking,
+                                  checked=self.checked_keep())
+
+    def _refresh_sections(self):
+        if not self._sections_on():
+            self.sort_combo.setCurrentText(self.KEEP_SORTS[0])
+            return
+        self._sections_key = None
+        self._schedule_sections(force=True)
+
+    def _on_keep_clicked(self, item):
+        data = item.data(Qt.UserRole) if item is not None else None
+        if not data or data[0] != "header":
+            return
+        label = data[1]
+        if label in self._folded_sections:
+            self._folded_sections.discard(label)
+        else:
+            self._folded_sections.add(label)
+        head = item.text()[2:]
+        item.setText(("▸ " if label in self._folded_sections else "▾ ")
+                     + head)
+        self._apply_keep_filter()
 
     def _edit_device_alias(self, name: str):
         """Context menu on an instance: the device-level LaTeX subscript
@@ -3378,7 +3680,17 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         except Exception:                         # noqa: BLE001
             pass
 
-    def _on_group_toggled(self, _on):
+    def _on_group_toggled(self, on):
+        # the menu's 'group by device' and the sort box stay in step
+        box = getattr(self, "sort_combo", None)
+        if box is not None:
+            want = (self.KEEP_SORTS[2] if on else
+                    self.KEEP_SORTS[1] if box.currentText()
+                    == self.KEEP_SORTS[2] else box.currentText())
+            if box.currentText() != want:
+                box.blockSignals(True)
+                box.setCurrentText(want)
+                box.blockSignals(False)
         if getattr(self, "_last_ranking", None):
             self._fill_keep_table(self._last_ranking,
                                   checked=self.checked_keep())
@@ -3583,6 +3895,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         seq = getattr(self, "_est_seq", 0) + 1
         self._est_seq = seq
         self.estimate_lbl.setText("estimate: …")
+        self.estimate_lbl.setToolTip("")
 
         # the re-cost probes real determinants (~0.3 s on fc) and ran on
         # the GUI thread at every tick change — a stall exactly when the
@@ -3598,7 +3911,19 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                 return
             n = len(keep)
             tick_note = f"  —  {n} ticked" if n else ""
-            self.estimate_lbl.setText(f"estimate: {est}{tick_note}")
+            full = f"estimate: {est}{tick_note}"
+            # the column shows the verdict, the time or 'not modelled',
+            # and the hover the reasons: how the solve runs, its size,
+            # the backend (field reports: the unmodelled sentence, then
+            # a modelled one of three lines, ran past the box on a
+            # Linux desktop)
+            head = str(est).split(" (", 1)[0].rstrip()
+            text, tip = full, ""
+            if head != str(est).strip():
+                text = f"estimate: {head} …{tick_note}"
+                tip = full
+            self._set_estimate_text(text, full)
+            self.estimate_lbl.setToolTip(tip)
             self._show_auto_backend(getattr(est, "backend", None))
             secs = getattr(est, "seconds", None)
             # an unmodelled path's seconds are an extrapolation the
@@ -4561,7 +4886,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         change is the fact that makes full-order vs lowest-order click, so
         it is said on every budgeted solve, not buried in a tab."""
         base = (f"{result.inp} → {result.out}:  "
-                f"{db_str(result.dc_gain_db)}, {result.n_terms} terms")
+                f"{view.gain_db_text(result)}, {result.n_terms} terms")
         loop = getattr(result, "loop_state", "")
         if loop:
             # closed or open, said first: on an stb bench the closed
@@ -4569,7 +4894,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             short = (f"open loop at {loop[11:].split(' cut')[0]}"
                      if loop.startswith("open loop: ") else loop)
             base = (f"{result.inp} → {result.out} ({short}):  "
-                    f"{db_str(result.dc_gain_db)}, {result.n_terms} terms")
+                    f"{view.gain_db_text(result)}, {result.n_terms} terms")
         if result.simplified:
             # the SAME accuracy statement the Summary leads with
             # (usability study: four different "within" figures)
@@ -4818,6 +5143,7 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                   self.a_add_report, self.a_export_csv):
             b.setEnabled(True)
         self._gate_explain_actions(result)
+        self._auto_explain(result)
 
     def _refresh_ledger(self, result):
         """Append the approximation ledger to the Summary, computed off
@@ -4929,7 +5255,9 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         deep = getattr(self, "_per_numeral_text", None)
         if deep is not None and deep[0] is result:
             answers.append(deep[1])            # carries the ratio lines
-        elif stories:
+        elif stories and getattr(self, "_explained_for", None) is result:
+            # the automatic pass lights the hovers; the block is the
+            # answer to Explain the numbers, asked of this result
             answers.append(self._stories_text(stories))
         if answers:
             head, sep, rest = txt.partition("\n\ndetail\n")
@@ -5024,7 +5352,8 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             defs = []
         if self.exprweb is not None:                      # KaTeX web view
             try:
-                numerals = {}
+                numerals, ticks = {}, {}
+                rkeep, deep = (), None
                 if self.controller is not None:
                     rkeep = (self.result.keep
                              if isinstance(self.result.keep, list) else ())
@@ -5039,13 +5368,16 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                         opened=op)
                     if stories or deep:
                         numerals = view.numeral_tips(stories or [],
-                                                     deep=deep)
+                                                     deep=deep,
+                                                     result=shown)
+                    if deep:
+                        ticks = view.numeral_ticks(deep, result=shown)
                 payload = view.expr_katex(
                     shown, base=base, aliases=aliases,
-                    numerals=numerals,
-                    numhint="collapsed operating-point products — run "
-                            "<b>Analysis → Explain the numbers</b> for the "
-                            "ranked contributors",
+                    numerals=numerals, numticks=ticks,
+                    numhint="collapsed operating-point products — "
+                            "<b>Analysis → Explain the numbers</b> resolves "
+                            "this number into its parts",
                     equivalents=defs)
                 # a lumped equivalent says what it stands for on hover
                 if self.controller is not None:
@@ -5056,9 +5388,17 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
                                 f"{payload['values'][n]} — exact parallel "
                                 f"lump at {e['node']}: "
                                 + " + ".join(e["members"]))
+                self._numticks = dict(payload.get("numticks") or {})
+                # numbers beside kept letters, not resolved yet: a click
+                # on one runs Explain the numbers
+                payload["can_explain"] = bool(
+                    rkeep and not deep and self.a_explain.isEnabled())
                 self.exprweb.set_payload(payload)
-            except Exception:
-                pass
+            except Exception as exc:                  # noqa: BLE001
+                # the view keeps its last payload; say so, or a hover
+                # that never updates has no explanation (field report)
+                self.log(f"expression view not refreshed: "
+                         f"{type(exc).__name__}: {exc}")
             return
         try:                                              # matplotlib fallback
             n = len(view._expr_lines(shown, base=base))
@@ -5072,6 +5412,29 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
         except Exception:
             self.expr_canvas.figure.clear()
             self.expr_canvas.draw_idle()
+
+    def _tick_from_numeral(self, tag: str) -> None:
+        """A click on a numeral: tick the parameter that makes up most
+        of it (view.numeral_ticks), show its row, and say what the next
+        solve will do with it."""
+        name = (getattr(self, "_numticks", None) or {}).get(tag)
+        if not name:
+            return
+        for r in range(self.keep_tbl.rowCount()):
+            it = self.keep_tbl.item(r, 0)
+            if (it is not None and it.text() == name
+                    and it.flags() & Qt.ItemIsUserCheckable):
+                it.setCheckState(Qt.Checked)
+                self.keep_tbl.setRowHidden(r, False)
+                self.keep_tbl.selectRow(r)
+                self.keep_tbl.scrollToItem(it)
+                self.statusBar().showMessage(
+                    f"ticked {name}, the largest part of that numeral — "
+                    f"Solve to write it in letters", 8000)
+                return
+        self.statusBar().showMessage(
+            f"{name} is the largest part of that numeral but is not in "
+            f"the keep list", 8000)
 
     def _select_keep_symbol(self, name: str):
         """A click on an expression symbol lands on its keep-table row -- the
@@ -5145,6 +5508,13 @@ class MainWindow(JobRunnerMixin, PersistenceMixin, ReportMixin,
             self._schematic_render()
         except Exception:                     # noqa: BLE001
             pass                              # decoration only
+        # the estimate line's link and the keep table's section rows
+        # carry theme inks baked in when they were drawn
+        if getattr(self, "_est_full", ""):
+            self._render_estimate()
+        if getattr(self, "_last_ranking", None) and self._sections_valid():
+            self._fill_keep_table(self._last_ranking,
+                                  checked=self.checked_keep())
         # surfaces that BAKED the old tokens into rich text or
         # brushes: the flow crumb, the message strip, the match-tint
         # rows of the Instances tree (field report: all three kept

@@ -125,6 +125,20 @@ def symbol_tex(name: str, base: bool = True, aliases: dict | None = None) -> str
         return aliases[leaf]
     return rf"\mathrm{{{leaf if base else full}}}"
 
+def katex_attr(tag: str) -> str:
+    """A numeral tag as it can ride in a KaTeX \\htmlData value.
+
+    KaTeX reads the value in math mode and writes some characters back
+    as macros: the middle dot that joins a monomial's letters
+    (explain.mono_key) comes out of data-num as \\cdotp, so the page
+    looked up 'CL\\cdotpgds_I0_MN0' in a table keyed 'CL·gds_I0_MN0'
+    and every per-numeral hover of a multi-letter monomial fell back to
+    the run-me prompt (field report on tb_ota2s_stb). '*' passes
+    through unchanged; the tag and the table's keys both go through
+    here, so they meet."""
+    return tag.replace("·", "*")
+
+
 def latex_eng(e, base: bool = True, wrap: bool = False,
               aliases: dict | None = None, num_tags=None) -> str:
     """sympy.latex, but every numeric coefficient in engineering notation and
@@ -137,7 +151,10 @@ def latex_eng(e, base: bool = True, wrap: bool = False,
     ``num_tags`` does the same for the NUMERALS: a str tags every numeric
     coefficient of this expression (an A0 or root-formula line), a dict maps
     individual Float atoms to their coefficient tag (num:k / den:k) -- the
-    handle the Explain-the-numbers hover resolves.
+    handle the Explain-the-numbers hover resolves. A (line, dict) pair
+    does both: a numeral the dict names wears its own tag plus the line
+    (data-line), so its hover gives its own story above the line's
+    ratio attribution; the others wear the line tag alone.
 
     sympy has no eng-format option, so swap each Float for a placeholder symbol,
     render, then substitute the engineering string back. Integer exponents (s^2)
@@ -151,7 +168,11 @@ def latex_eng(e, base: bool = True, wrap: bool = False,
     # individual stories are not resolved (that would need per-kept-
     # monomial attribution), so the tag is starred and the tooltip says
     # the attribution is shared
+    fine = {}
+    if isinstance(num_tags, tuple):
+        num_tags, fine = num_tags
     line_tag = num_tags if isinstance(num_tags, str) else None
+    plain_line = line_tag
     if line_tag and len(floats) > 1:
         line_tag += "*"
     subs, repl = {}, {}
@@ -161,15 +182,20 @@ def latex_eng(e, base: bool = True, wrap: bool = False,
         # the expression, so sympy writes "- 994.7 f", never the
         # "+ -994.7 f" the usability study met
         neg = bool(f < 0)
-        if abs(float(f)) == 1.0 and not (wrap and (line_tag or (
-                num_tags or {}).get(f))):
+        if abs(float(f)) == 1.0 and not (wrap and (line_tag or fine.get(f)
+                                                   or (num_tags or {})
+                                                   .get(f))):
             subs[f] = sp.Integer(-1 if neg else 1)    # "- g", not "- 1 g"
             continue
         subs[f] = -sp.Symbol(t) if neg else sp.Symbol(t)
         val = _eng_coeff_tex(-f if neg else f)
+        own = fine.get(f) or fine.get(-f)
         tag = line_tag if line_tag else (num_tags or {}).get(f)
-        if wrap and tag:
-            val = rf"\htmlData{{num={tag}}}{{{val}}}"
+        if wrap and own and plain_line:
+            val = (rf"\htmlData{{num={katex_attr(own)},"
+                   rf"line={plain_line}}}{{{val}}}")
+        elif wrap and tag:
+            val = rf"\htmlData{{num={katex_attr(tag)}}}{{{val}}}"
         repl[t] = val
     expr = e.xreplace(subs) if subs else e
 

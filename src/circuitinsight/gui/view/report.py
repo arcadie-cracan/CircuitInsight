@@ -9,6 +9,25 @@ from .format import _fmt_root
 from .simplify import _expr_lines, _result_qty, tf_latex
 
 
+
+def mid_gain(result):
+    """The result's in-band gain when it is not its DC gain (a
+    FlatGain of kind 'mid', analysis/flatgain.py), else None."""
+    fg = getattr(result, "flat_gain", None)
+    return fg if fg is not None and fg.kind == "mid" else None
+
+
+def gain_db_text(result, digits: int = 2) -> str:
+    """The level a status line quotes: the DC gain in dB, or, for a
+    band-pass result, the in-band gain and where it is flat (H(0) = 0
+    printed as -inf dB before)."""
+    from ...units import db_str
+
+    fg = mid_gain(result)
+    if fg is not None:
+        return f"{fg.db:.{digits}f} dB {fg.describe()}"
+    return db_str(result.dc_gain_db, digits)
+
 def stability_lines(result) -> list[str]:
     """The Lienard-Chipart conditions of a loop gain solved with symbols
     kept, one line each, or the note saying why there are none."""
@@ -267,6 +286,13 @@ def summary_text(result, ledger=None) -> str:
         "Y": ("Y0      ", "S", "dBS"),
         "T": ("T0      ", "", "dB"),
     }.get(q, ("DC gain ", "", "dB"))
+    fg = mid_gain(result)
+    if fg is not None:
+        # a band-pass result's quoted gain is the flat one, not H(0)
+        mid = {"Z": "Z mid   ", "Y": "Y mid   ",
+               "T": "T mid   "}.get(q, "A mid   ")
+        lines.append(f"{mid}: "
+                     + dc_text(fg.value, unit, dbu) + f", {fg.describe()}")
     lines.append(f"{label}: " + dc_text(result.dc_gain, unit, dbu))
     if getattr(result, "from_supply", False) and q not in ("Z", "Y", "T"):
         # a transfer from a supply rail is read as its rejection: the

@@ -26,6 +26,13 @@ os.environ["CIRCUITINSIGHT_CACHE_DIR"] = str(_SCRATCH / "cal")
 # the venv's MKL cannot always load its threading layer, and then any complex
 # LAPACK call kills the process
 os.environ.setdefault("MKL_THREADING_LAYER", "SEQUENTIAL")
+# most GUI tests read the keep table by row index: its singularity
+# sections (a background solve that reorders it) stay off unless a
+# test turns them on
+os.environ.setdefault("CIRCUITINSIGHT_KEEP_SECTIONS", "0")
+# the automatic coefficient pass after a solve runs off the GUI thread;
+# tests that want it call it, others keep their timing
+os.environ.setdefault("CIRCUITINSIGHT_AUTO_EXPLAIN", "0")
 
 # Qt's offscreen platform on Windows finds no fonts unless told where they
 # are, and then draws every glyph as a box: an ink measurement near a label

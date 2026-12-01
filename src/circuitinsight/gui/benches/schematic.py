@@ -109,7 +109,9 @@ def _floor_fill_style(decl: str, fill_px: float, paper: str) -> str:
     """One library style declaration in the floor layer: a FILL-ONLY
     shape -- fill set, stroke:none, the arrowheads -- is outlined in
     its own fill ink, `fill_px` wide, so far out it reads as a blob
-    at least that size. Paper-colored and transparent fills stay
+    at least that size; the corners are mitred, so an arrowhead keeps
+    its point (a round join drew it as a rounded blob; miter limit 6
+    keeps tips down to about 19 degrees). Paper-colored and transparent fills stay
     unlined: they are plates, not ink. Anything else passes."""
     props = {}
     for part in decl.split(";"):
@@ -124,7 +126,8 @@ def _floor_fill_style(decl: str, fill_px: float, paper: str) -> str:
             or _ink_key(fill) == paper):
         return decl
     props.update({"stroke": fill, "stroke-width": f"{fill_px:g}",
-                  "stroke-linejoin": "round", "fill": "none"})
+                  "stroke-linejoin": "miter",
+                  "stroke-miterlimit": "6", "fill": "none"})
     return ";".join(f"{k}:{v}" for k, v in props.items())
 
 

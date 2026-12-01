@@ -231,6 +231,10 @@ def test_fill_only_artwork_is_outlined_in_its_own_ink():
     assert arrow["stroke"] == "#000000"            # its own ink
     assert arrow["stroke-width"] == "3"
     assert arrow["fill"] == "none"                 # outline only
+    # mitred corners keep the arrow pointed: a round join drew
+    # every zoomed-out arrowhead as a rounded blob (field report)
+    assert arrow["stroke-linejoin"] == "miter"
+    assert float(arrow["stroke-miterlimit"]) >= 4
     plate = dict(p.split(":", 1) for p in styles[1].split(";"))
     assert plate["stroke"] == "none"               # paper: not ink
     # compose's attribute-form label stays a label: no outline

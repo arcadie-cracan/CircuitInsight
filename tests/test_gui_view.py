@@ -824,3 +824,50 @@ def test_copied_latex_takes_no_micro_sign_and_an_over_budget_gbw_says_so():
     form.over_budget = True
     gbw = [ln for ln in form.describe().splitlines() if ln.startswith("GBW")]
     assert "from a form NOT within its allowed error" in gbw[0]
+
+
+def test_a_root_formula_shows_its_value_and_its_error():
+    """Under each p1 or z1 formula, the frequency it gives at the
+    operating point beside the displayed model's true lowest root, as
+    the margin equation sets its named formulas beside the exact PM; no
+    footnote naming a root that has no formula (field report: the note
+    said p1, z1 where only p1 was written)."""
+    import re
+    import warnings
+
+    import numpy as np
+
+    from circuitinsight import SessionController
+    from circuitinsight.gui.view.simplify import _expr_lines
+
+    fx = (Path(__file__).resolve().parent / "fixtures" / "spectre"
+          / "miller")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        c = SessionController.open(fx / "tb_ota2s_stb.cin.json",
+                                   fx / "psf_stb")
+        c.set_matches(("I0.MN0", "I0.MN1"), ("I0.MP0", "I0.MP1"))
+        c.apply_compensation("IPRB0", [], removed=("I0.Cc", "I0.Rz"))
+        r = c.loop_gain(
+            "IPRB0", keep=["gm_I0_MN0", "gm_I0_MP2", "gds_I0_MN0",
+                           "gds_I0_MN3", "gds_I0_MP2", "gds_I0_MP1",
+                           "cgd_I0_MP2", "CL", "cgs_I0_MP2"],
+            form="lowest", strategy="plain",
+            strategy_opts={"gain_db": 1.9, "phase_deg": 30.0, "cap": 6},
+            band_fmin=1.0, band_fmax=72.9e6)
+    lines = _expr_lines(r)
+    labels = [lab for lab, _ in lines]
+    texts = [tex for _, tex in lines]
+    assert not any("rad/s" in t for t in texts)
+    assert any(lab.startswith("p_1") for lab in labels)
+    i = next(k for k, lab in enumerate(labels) if lab.startswith("p_1"))
+    check = texts[i + 1]
+    assert check.startswith(r"f_{p1} = \frac{|p_1|}{2\pi}")
+    assert "true" in check
+    m = re.search(r"\(([+-]\d+\.\d)", check)
+    true = float(np.min(np.abs(np.asarray(r.tf.poles())[
+        np.abs(np.asarray(r.tf.poles())) > 0])))
+    assert m and true > 0
+    # a z1 check appears only where a z1 formula is written
+    if not any(lab.startswith("z_1") for lab in labels):
+        assert not any(t.startswith("f_{z1}") for t in texts)

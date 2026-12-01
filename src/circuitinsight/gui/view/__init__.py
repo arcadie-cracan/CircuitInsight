@@ -43,6 +43,7 @@ from .simplify import (  # noqa: F401
     expr_katex,
     expr_value_map,
     numeral_tips,
+    numeral_ticks,
     prepare_display,
     round_expr,
     tf_latex,
@@ -69,6 +70,8 @@ from .figures import (  # noqa: F401
     whatif_fn,
 )
 from .report import (  # noqa: F401
+    gain_db_text,
+    mid_gain,
     html_report,
     markdown_report,
     report_section,

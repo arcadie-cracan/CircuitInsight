@@ -124,3 +124,18 @@ def test_analyze_harvests_layout_hints_beside_the_cin():
     body = launch[launch.index("(defun CInExportHints"):]
     nxt = body.find("(defun", 1)
     assert "errset" in (body[:nxt] if nxt > 0 else body)
+
+
+def test_the_stb_probe_exports_as_a_zero_volt_source():
+    """analogLib iprobe's CDF names the spectre primitive "iprobe", which no
+    componentName maps; without an override the exporter left IPRB0 out as
+    an unknown cell, Spectre still wrote its OP record, and the OP join
+    refused the whole session. The loop-gain tools read the probe as a
+    0 V vsource tagged cell "iprobe"."""
+    import re
+
+    src = skill.path("cin_export.il").read_text(encoding="utf-8")
+    block = re.search(r"\(setq CInDeviceOverrides(.*?)\)\)\)", src, re.S)
+    assert block, "CInDeviceOverrides not found"
+    pairs = dict(re.findall(r'\(list "([^"]+)"\s+"([^"]+)"', block.group(1)))
+    assert pairs.get("iprobe") == "vsource"
